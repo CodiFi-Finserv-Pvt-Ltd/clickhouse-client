@@ -72,6 +72,7 @@ You also need a ClickHouse JDBC driver on the classpath:
 | **2.1.0** | **Login report** (third type, `addLoginReport`) using `SummingMergeTree` for auto-counted logins. **Tolerant mapping (SafeBind)** — a missing/bad field is stored as NULL and never throws. |
 | **2.2.0** | **Fallback mechanism** — on an insert failure, batches are written to **disk or S3** and a background task recovers them into ClickHouse when it's back (delete-after-confirm). Configurable, opt-in, non-breaking. |
 | **2.3.0** | **Three new types**: email logs (`addEmailLog`), SMS logs (`addSmsLog`), order details (`addOrderDetail`). **OTP masking** for email/SMS. **Decimal(18,6)** numeric fields for orders (string input auto-parsed). **Safer logging** — failure logs never print row data. **Per-row outage logging** to OpenSearch (access/rest, opt-in). |
+| **2.4.0** *(in development)* | **Configurable masking** (`MaskingConfig`) — per-project PARTIAL (`key:first:last`), FULL (`****`) and EMAIL (`j***@gmail.com`) rules, matched by exact normalized key name (no substring matches). Opt-in via a new last constructor parameter; older constructors keep today's masking. |
 
 The current version is **2.3.0** and is fully backward compatible — upgrading changes nothing until you opt into the new features.
 
@@ -228,6 +229,29 @@ All keys use the `clickhouse.fallback.` prefix. Nothing here is needed unless yo
 | `outage.loginfo` | optional | `true` prints each access/rest log to a dedicated logger during an outage (for OpenSearch). Default `false`. |
 
 > **Key rule:** `max.size.mb` is mandatory to actually use disk or S3. If you enable fallback but omit it, only the in-memory buffer is used.
+
+### Masking (`clickhouse.masking.` — 2.4.0)
+
+Masks req/res bodies of access and REST logs (DB insert, fallback files and outage INFO lines). Opt in by passing a `MaskingConfig` as the last constructor argument; without it, the logger masks exactly as before (driven by `maskingEnabled`).
+
+| Property | Notes |
+|----------|-------|
+| `enabled` | `true` to mask. Default `false`. When a `MaskingConfig` is passed, this replaces the `maskingEnabled` argument. |
+| `partial.keys` | CSV of `key:keepFirst:keepLast`. A key without a ratio uses its built-in rule (pan/pan_no 3:1, aadhaar/aadhar/mobile 0:4), otherwise keep-last-4. A malformed ratio is WARNed and that key is FULL-masked. Default `pan:3:1,panno:3:1,aadhaar:0:4,aadhar:0:4,mobile:0:4`. |
+| `full.keys` | CSV; value becomes `****` (length hidden). Default `otp,password,cvv,pin`. |
+| `email.keys` | CSV; `john.doe@gmail.com` → `j***@gmail.com`. Default `email`. |
+
+For each list: missing/blank → defaults; `none` → that category off; anything else → exactly those keys.
+
+**Key matching** is by exact name after normalizing (lowercase, `_` and `-` removed): `pan`, `PAN` match `pan`; `pan_no`, `PAN-NO` match `panno`. `panel`, `span`, `userId`, `amount` never match — there is no substring matching, so list every variant a project uses (e.g. `mobile,mobileno`). If a key is in several lists: full > email > partial. Nested objects and arrays are walked at any depth; scalars inside an array under a masked key get that key's rule. Non-JSON bodies are stored unchanged.
+
+```java
+MaskingConfig masking = MaskingConfig.fromProperties(props);       // or fromMap(map)
+// or: MaskingConfig.defaults().setPartialKeys("pan:3:1,account_no:0:4").setFullKeys("otp,pin,mpin")
+logger = new ClickHouseAccessLogger(dataSource, batchSize, flushIntervalSeconds,
+    true, "logs_db", maskingEnabled, maxBatchBytes, retryBufferMaxBytes,
+    tableRetrySeconds, fb, masking);
+```
 
 ---
 

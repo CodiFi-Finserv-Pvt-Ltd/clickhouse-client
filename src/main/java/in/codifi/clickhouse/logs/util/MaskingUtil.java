@@ -1,10 +1,19 @@
 package in.codifi.clickhouse.logs.util;
 
+import java.util.Map;
+
 import org.json.simple.JSONArray;
 import org.json.simple.JSONObject;
 import org.json.simple.parser.JSONParser;
+import org.json.simple.parser.ParseException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import in.codifi.clickhouse.logs.masking.MaskingConfig;
 
 public class MaskingUtil {
+
+    private static final Logger log = LoggerFactory.getLogger(MaskingUtil.class);
 
     private static final String PAN_MASK    = "M:3:1";
     private static final String AADHAR_MASK = "M:0:4";
@@ -83,6 +92,116 @@ public class MaskingUtil {
             stars.append("*");
         }
         return start + stars + end;
+    }
+
+    // =================================================================
+    // 2.4.0 configurable masking (MaskingConfig). The legacy maskJson(String) above is unchanged
+    // and still used by loggers built without a MaskingConfig.
+    // =================================================================
+
+    private static final String FIXED_MASK = "****";
+
+    /**
+     * Masks a JSON body with the given rules. Walks objects/arrays at any depth; scalar elements of
+     * an array under a masked key get that key's rule. Returns the input unchanged when the config
+     * is null/disabled, the body is not a JSON object/array, or nothing matched. Never throws.
+     */
+    public static String maskJson(String jsonStr, MaskingConfig cfg) {
+        if (jsonStr == null || jsonStr.isEmpty() || cfg == null || !cfg.isEnabled()) {
+            return jsonStr;
+        }
+        try {
+            Object parsed = new JSONParser().parse(jsonStr);
+            if (!(parsed instanceof JSONObject) && !(parsed instanceof JSONArray)) {
+                log.debug("Body is not a JSON object/array; left unmasked");
+                return jsonStr;
+            }
+            boolean[] changed = {false};
+            walk(parsed, cfg, null, changed);
+            return changed[0] ? parsed.toString() : jsonStr;
+        } catch (ParseException e) {
+            log.debug("Body is not JSON; left unmasked");
+            return jsonStr;
+        } catch (Throwable t) {
+            log.debug("Masking skipped ({})", t.getClass().getSimpleName());
+            return jsonStr;
+        }
+    }
+
+    /** @param inherited normalized key whose rule applies to scalar array elements, or null */
+    @SuppressWarnings("unchecked")
+    private static void walk(Object node, MaskingConfig cfg, String inherited, boolean[] changed) {
+        if (node instanceof JSONObject) {
+            for (Object o : ((JSONObject) node).entrySet()) {
+                Map.Entry<Object, Object> e = (Map.Entry<Object, Object>) o;
+                Object value = e.getValue();
+                if (value == null) continue;
+                String nk = MaskingConfig.normalizeKey(String.valueOf(e.getKey()));
+                MaskingConfig.Rule rule = cfg.ruleFor(nk);
+                if (value instanceof JSONObject) {
+                    walk(value, cfg, null, changed);
+                } else if (value instanceof JSONArray) {
+                    walk(value, cfg, rule != MaskingConfig.Rule.NONE ? nk : null, changed);
+                } else if (rule != MaskingConfig.Rule.NONE) {
+                    e.setValue(apply(rule, nk, value.toString(), cfg));
+                    changed[0] = true;
+                }
+            }
+        } else if (node instanceof JSONArray) {
+            JSONArray arr = (JSONArray) node;
+            for (int i = 0; i < arr.size(); i++) {
+                Object el = arr.get(i);
+                if (el == null) continue;
+                if (el instanceof JSONObject) {
+                    walk(el, cfg, null, changed);
+                } else if (el instanceof JSONArray) {
+                    walk(el, cfg, inherited, changed);
+                } else if (inherited != null) {
+                    arr.set(i, apply(cfg.ruleFor(inherited), inherited, el.toString(), cfg));
+                    changed[0] = true;
+                }
+            }
+        }
+    }
+
+    private static String apply(MaskingConfig.Rule rule, String nk, String value, MaskingConfig cfg) {
+        switch (rule) {
+            case FULL:  return maskFull(value);
+            case EMAIL: return maskEmail(value);
+            case PARTIAL: {
+                int[] r = cfg.partialRatio(nk);
+                return r != null ? maskPartial(value, r[0], r[1]) : maskFull(value);
+            }
+            default:    return value;
+        }
+    }
+
+    /** Keeps the first {@code keepFirst} and last {@code keepLast} chars; {@code ****} if that would expose everything. */
+    public static String maskPartial(String value, int keepFirst, int keepLast) {
+        if (value == null || value.isEmpty()) return value;
+        if (keepFirst < 0 || keepLast < 0) return FIXED_MASK;
+        if ((long) keepFirst + keepLast >= value.length()) return FIXED_MASK;
+        StringBuilder sb = new StringBuilder(value.length());
+        sb.append(value, 0, keepFirst);
+        for (int i = 0, n = value.length() - keepFirst - keepLast; i < n; i++) sb.append('*');
+        sb.append(value, value.length() - keepLast, value.length());
+        return sb.toString();
+    }
+
+    /** Always {@code ****} (hides value and length); null/empty as-is. */
+    public static String maskFull(String value) {
+        if (value == null || value.isEmpty()) return value;
+        return FIXED_MASK;
+    }
+
+    /** {@code john@gmail.com} → {@code j***@gmail.com}; values without a local part before '@' are returned as-is. */
+    public static String maskEmail(String value) {
+        if (value == null || value.isEmpty()) return value;
+        int at = value.indexOf('@');
+        if (at <= 0) return value;
+        String domain = value.substring(at);
+        if (at <= 1) return "*" + domain;
+        return value.charAt(0) + "***" + domain;
     }
 
     private static final String OTP_MASK = "****";

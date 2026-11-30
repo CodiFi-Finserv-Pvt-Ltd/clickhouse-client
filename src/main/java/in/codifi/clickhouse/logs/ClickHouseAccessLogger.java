@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 
 import in.codifi.clickhouse.logs.fallback.FallbackConfig;
 import in.codifi.clickhouse.logs.fallback.FallbackManager;
+import in.codifi.clickhouse.logs.masking.MaskingConfig;
 import in.codifi.clickhouse.logs.model.AccessLogModel;
 import in.codifi.clickhouse.logs.model.EmailLogModel;
 import in.codifi.clickhouse.logs.model.OrderDetailModel;
@@ -103,15 +104,37 @@ public class ClickHouseAccessLogger {
             boolean createTables, String database, boolean maskingEnabled,
             long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
             FallbackConfig fallbackConfig) {
+        this(ds, batchSize, flushIntervalSeconds, createTables, database, maskingEnabled,
+                maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, fallbackConfig, null);
+    }
+
+    // ---- 2.4.0 constructor with configurable masking ----
+
+    /**
+     * Same as the 2.2.0 constructor, plus per-project masking rules.
+     *
+     * @param maskingConfig  Masking rules (see {@link MaskingConfig#fromProperties}). When non-null,
+     *                       its enabled flag and rules govern req/res body masking and
+     *                       {@code maskingEnabled} is ignored. {@code null} keeps the legacy
+     *                       behaviour driven by {@code maskingEnabled}.
+     */
+    public ClickHouseAccessLogger(DataSource ds, int batchSize, int flushIntervalSeconds,
+            boolean createTables, String database, boolean maskingEnabled,
+            long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
+            FallbackConfig fallbackConfig, MaskingConfig maskingConfig) {
+
+        if (maskingConfig != null) {
+            log.info("ClickHouse body masking: {}", maskingConfig);
+        }
 
         int interval = flushIntervalSeconds < 1 ? 60 : flushIntervalSeconds;
         if (interval != flushIntervalSeconds) {
             log.warn("flushIntervalSeconds ({}) is invalid; defaulting to 60", flushIntervalSeconds);
         }
 
-        AccessLogWriter writer = new AccessLogWriter(ds, maskingEnabled);
+        AccessLogWriter writer = new AccessLogWriter(ds, maskingEnabled, maskingConfig);
         AccessLogCache  cache  = new AccessLogCache();
-        FallbackManager fallback = FallbackManager.create(fallbackConfig, ds, database, maskingEnabled);
+        FallbackManager fallback = FallbackManager.create(fallbackConfig, ds, database, maskingEnabled, maskingConfig);
         this.batchService      = new AccessLogBatchService(cache, writer, batchSize, interval,
                 database, maxBatchBytes, retryBufferMaxBytes, fallback);
 

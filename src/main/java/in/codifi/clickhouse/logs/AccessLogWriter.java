@@ -17,6 +17,7 @@ import in.codifi.clickhouse.logs.model.RestAccessLogModel;
 import in.codifi.clickhouse.logs.model.SmsLogModel;
 import in.codifi.clickhouse.logs.model.UserLoginReportModel;
 import in.codifi.clickhouse.logs.util.CommonUtils;
+import in.codifi.clickhouse.logs.masking.MaskingConfig;
 import in.codifi.clickhouse.logs.util.MaskingUtil;
 import in.codifi.clickhouse.logs.util.SafeBind;
 
@@ -26,6 +27,7 @@ public class AccessLogWriter {
 
     private final DataSource ds;
     private final boolean    maskingEnabled;
+    private final MaskingConfig maskingConfig; // null = legacy masking (maskingEnabled + built-in rules)
 
     // Legacy constructors kept for binary/source compatibility; commonUtils is no longer used.
     public AccessLogWriter(DataSource ds, CommonUtils commonUtils) {
@@ -33,13 +35,27 @@ public class AccessLogWriter {
     }
 
     public AccessLogWriter(DataSource ds, CommonUtils commonUtils, boolean maskingEnabled) {
-        this.ds             = ds;
-        this.maskingEnabled = maskingEnabled;
+        this(ds, maskingEnabled, null);
     }
 
     public AccessLogWriter(DataSource ds, boolean maskingEnabled) {
+        this(ds, maskingEnabled, null);
+    }
+
+    /**
+     * @param maskingConfig when non-null its rules and enabled flag govern body masking and
+     *                      {@code maskingEnabled} is ignored; when null, legacy masking applies.
+     */
+    public AccessLogWriter(DataSource ds, boolean maskingEnabled, MaskingConfig maskingConfig) {
         this.ds             = ds;
-        this.maskingEnabled = maskingEnabled;
+        this.maskingConfig  = maskingConfig;
+        this.maskingEnabled = maskingConfig != null ? maskingConfig.isEnabled() : maskingEnabled;
+    }
+
+    /** Masks a req/res body per the configured mode. Never throws. */
+    private String maskBody(String body) {
+        if (!maskingEnabled || body == null) return body;
+        return maskingConfig != null ? MaskingUtil.maskJson(body, maskingConfig) : MaskingUtil.maskJson(body);
     }
 
     // -----------------------------------------------------------------
@@ -109,12 +125,12 @@ public class AccessLogWriter {
         SafeBind.bindNullableString(ps, i++, entry::getReqId, tableName, "req_id");             //  8
 
         String req = entry.getReqBody();
-        if (maskingEnabled && req != null) req = MaskingUtil.maskJson(req);
+        req = maskBody(req);
         final String reqFinal = req;
         SafeBind.bindString(ps, i++, () -> reqFinal, tableName, "req_body");                    //  9
 
         String res = entry.getResBody();
-        if (maskingEnabled && res != null) res = MaskingUtil.maskJson(res);
+        res = maskBody(res);
         final String resFinal = res;
         SafeBind.bindString(ps, i++, () -> resFinal, tableName, "res_body");                     // 10
 
@@ -199,12 +215,12 @@ public class AccessLogWriter {
         SafeBind.bindNullableString(statement, i++, m::getSource, tableName, "source");           //  7
 
         String reqBody = m.getReqBody();
-        if (maskingEnabled && reqBody != null) reqBody = MaskingUtil.maskJson(reqBody);
+        reqBody = maskBody(reqBody);
         final String reqFinal = reqBody;
         SafeBind.bindString(statement, i++, () -> reqFinal, tableName, "req_body");               //  8
 
         String resBody = m.getResBody();
-        if (maskingEnabled && resBody != null) resBody = MaskingUtil.maskJson(resBody);
+        resBody = maskBody(resBody);
         final String resFinal = resBody;
         SafeBind.bindString(statement, i++, () -> resFinal, tableName, "res_body");                //  9
 

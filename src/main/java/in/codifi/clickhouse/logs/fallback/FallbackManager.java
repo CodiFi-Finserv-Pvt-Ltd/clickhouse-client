@@ -32,6 +32,7 @@ import in.codifi.clickhouse.logs.model.OrderDetailModel;
 import in.codifi.clickhouse.logs.model.RestAccessLogModel;
 import in.codifi.clickhouse.logs.model.SmsLogModel;
 import in.codifi.clickhouse.logs.model.UserLoginReportModel;
+import in.codifi.clickhouse.logs.masking.MaskingConfig;
 import in.codifi.clickhouse.logs.util.MaskingUtil;
 
 /**
@@ -60,6 +61,7 @@ public final class FallbackManager {
     private final AccessLogWriter writer;    // masks bodies when maskingEnabled
     private final AccessLogWriter rawWriter; // never masks — for files whose bodies are already masked
     private final boolean         maskingEnabled;
+    private final UnaryOperator<String> bodyMasker; // legacy or MaskingConfig-based, per construction
     private final boolean         outageLogInfo;
     private final Set<LogType>    logTypes;
     private final long            maxBytes;
@@ -84,12 +86,13 @@ public final class FallbackManager {
     private final ScheduledExecutorService recovery;
 
     private FallbackManager(FallbackConfig cfg, FallbackStore store, DataSource ds, String database,
-            boolean maskingEnabled) {
+            boolean maskingEnabled, MaskingConfig maskingConfig) {
         this.store          = store;
         this.ds             = ds;
-        this.writer         = new AccessLogWriter(ds, maskingEnabled);
+        this.writer         = new AccessLogWriter(ds, maskingEnabled, maskingConfig);
         this.rawWriter      = new AccessLogWriter(ds, false);
-        this.maskingEnabled = maskingEnabled;
+        this.maskingEnabled = maskingConfig != null ? maskingConfig.isEnabled() : maskingEnabled;
+        this.bodyMasker     = maskingConfig != null ? b -> MaskingUtil.maskJson(b, maskingConfig) : MaskingUtil::maskJson;
         this.outageLogInfo  = cfg.isOutageLogInfo();
         this.logTypes       = cfg.getLogTypes();
         this.maxBytes       = cfg.getMaxSizeMb() * 1024L * 1024L;
@@ -133,6 +136,15 @@ public final class FallbackManager {
      * disabled or not usable — the caller then uses the in-memory retry buffer. Never throws.
      */
     public static FallbackManager create(FallbackConfig cfg, DataSource ds, String database, boolean maskingEnabled) {
+        return create(cfg, ds, database, maskingEnabled, null);
+    }
+
+    /**
+     * Same as {@link #create(FallbackConfig, DataSource, String, boolean)}; a non-null
+     * {@code maskingConfig} governs body masking (its enabled flag replaces {@code maskingEnabled}).
+     */
+    public static FallbackManager create(FallbackConfig cfg, DataSource ds, String database, boolean maskingEnabled,
+            MaskingConfig maskingConfig) {
         try {
             if (cfg == null || !cfg.isEnabled()) {
                 return null;
@@ -164,7 +176,7 @@ public final class FallbackManager {
                 return null;
             }
 
-            FallbackManager m = new FallbackManager(cfg, store, ds, database, maskingEnabled);
+            FallbackManager m = new FallbackManager(cfg, store, ds, database, maskingEnabled, maskingConfig);
             m.start();
             log.info("ClickHouse fallback enabled: store={}, instance={}, maxSizeMb={}, logTypes={}, recoveryIntervalSeconds={}",
                     store.describe(), m.instanceId, cfg.getMaxSizeMb(), cfg.getLogTypes(), m.intervalSeconds);
@@ -196,7 +208,7 @@ public final class FallbackManager {
      */
     public void logOutageRows(LogType type, List<?> rows) {
         if (!outageLogInfo || rows == null || (type != LogType.ACCESS && type != LogType.REST)) return;
-        UnaryOperator<String> bodyMapper = maskingEnabled ? MaskingUtil::maskJson : UnaryOperator.identity();
+        UnaryOperator<String> bodyMapper = maskingEnabled ? bodyMasker : UnaryOperator.identity();
         for (Object row : rows) {
             try {
                 outageLog.info("ClickHouse outage {} log: {}", type.dir(), FallbackCodec.encodeRow(type, row, bodyMapper));
@@ -236,7 +248,7 @@ public final class FallbackManager {
         try {
             // Only access/rest carry req/res bodies; masking never applies to login/email/sms.
             boolean masked = maskingEnabled && (type == LogType.ACCESS || type == LogType.REST);
-            UnaryOperator<String> bodyMapper = masked ? MaskingUtil::maskJson : UnaryOperator.identity();
+            UnaryOperator<String> bodyMapper = masked ? bodyMasker : UnaryOperator.identity();
             byte[] data = FallbackCodec.encode(type, rows, masked, bodyMapper);
 
             if (sizeBytes.addAndGet(data.length) > maxBytes) {
