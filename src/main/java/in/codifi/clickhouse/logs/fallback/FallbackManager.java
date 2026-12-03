@@ -191,8 +191,33 @@ public final class FallbackManager {
         recovery.scheduleWithFixedDelay(this::recoverOnce, FIRST_CYCLE_SEC, intervalSeconds, TimeUnit.SECONDS);
     }
 
-    public void shutdown() {
+    /** Stops new recovery cycles without waiting; a running cycle stops before its next file. */
+    public void stopRecovery() {
         recovery.shutdown();
+    }
+
+    /** Stops the recovery thread and waits up to 10 s for a running replay. Never throws. */
+    public void shutdown() {
+        shutdown(10, TimeUnit.SECONDS);
+    }
+
+    /** Stops the recovery thread and waits up to {@code timeout} for a running replay. Never throws. */
+    public void shutdown(long timeout, TimeUnit unit) {
+        recovery.shutdown();
+        boolean interrupted = false;
+        try {
+            if (!recovery.awaitTermination(timeout, unit)) {
+                recovery.shutdownNow();
+                log.warn("Fallback recovery did not stop within {} {}; interrupted it. The file being replayed "
+                        + "is kept and replayed on next start (its rows may be inserted twice)", timeout, unit);
+            }
+        } catch (InterruptedException e) {
+            interrupted = true;
+            recovery.shutdownNow();
+        } catch (Throwable t) {
+            log.warn("Fallback recovery shutdown failed ({})", t.getClass().getSimpleName());
+        }
+        if (interrupted) Thread.currentThread().interrupt();
     }
 
     public String getInstanceId() {
@@ -303,6 +328,10 @@ public final class FallbackManager {
             int files = 0;
             long rows = 0L;
             for (FallbackStore.Entry e : own) {
+                if (recovery.isShutdown()) {
+                    log.info("Fallback recovery stopping for shutdown; {} file(s) left for next start", own.size() - files);
+                    return;
+                }
                 byte[] data;
                 try {
                     data = store.read(e.path);

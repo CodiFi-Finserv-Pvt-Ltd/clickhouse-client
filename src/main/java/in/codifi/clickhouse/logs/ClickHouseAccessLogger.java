@@ -32,6 +32,7 @@ public class ClickHouseAccessLogger {
     private static final Logger log = LoggerFactory.getLogger(ClickHouseAccessLogger.class);
 
     private final AccessLogBatchService batchService;
+    private volatile Thread             initThread; // table-init retry loop; stopped on shutdown
 
     // Default values used when shorter constructors delegate.
     private static final int    DEFAULT_BATCH_SIZE             = 2000;
@@ -42,6 +43,7 @@ public class ClickHouseAccessLogger {
     private static final long   DEFAULT_MAX_BATCH_BYTES        = 10_000_000L;
     private static final long   DEFAULT_RETRY_BUFFER_MAX_BYTES = 50_000_000L;
     private static final int    DEFAULT_TABLE_RETRY_SECONDS    = 300;
+    private static final int    DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = AccessLogBatchService.DEFAULT_SHUTDOWN_TIMEOUT_SECONDS;
 
     // ---- existing constructors — all delegate, kept for source/binary compat ----
 
@@ -122,6 +124,26 @@ public class ClickHouseAccessLogger {
             boolean createTables, String database, boolean maskingEnabled,
             long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
             FallbackConfig fallbackConfig, MaskingConfig maskingConfig) {
+        this(ds, batchSize, flushIntervalSeconds, createTables, database, maskingEnabled,
+                maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, fallbackConfig, maskingConfig,
+                DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
+    }
+
+    // ---- 2.4.0 constructor with configurable shutdown timeout ----
+
+    /**
+     * Same as the constructor above, plus the shutdown time budget.
+     *
+     * @param shutdownTimeoutSeconds  Total time {@link #shutdown()} may spend waiting on ClickHouse
+     *                                (default 30). When it is used up, remaining rows go to the
+     *                                fallback store, or are reported at ERROR if fallback is disabled.
+     *                                Keep it below your platform's stop timeout (systemd
+     *                                {@code TimeoutStopSec}, Kubernetes {@code terminationGracePeriodSeconds}).
+     */
+    public ClickHouseAccessLogger(DataSource ds, int batchSize, int flushIntervalSeconds,
+            boolean createTables, String database, boolean maskingEnabled,
+            long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
+            FallbackConfig fallbackConfig, MaskingConfig maskingConfig, int shutdownTimeoutSeconds) {
 
         if (maskingConfig != null) {
             log.info("ClickHouse body masking: {}", maskingConfig);
@@ -136,12 +158,12 @@ public class ClickHouseAccessLogger {
         AccessLogCache  cache  = new AccessLogCache();
         FallbackManager fallback = FallbackManager.create(fallbackConfig, ds, database, maskingEnabled, maskingConfig);
         this.batchService      = new AccessLogBatchService(cache, writer, batchSize, interval,
-                database, maxBatchBytes, retryBufferMaxBytes, fallback);
+                database, maxBatchBytes, retryBufferMaxBytes, fallback, shutdownTimeoutSeconds);
 
         if (createTables) {
             AccessLogTableManager tableManager = new AccessLogTableManager(ds, database);
             Thread initThread = new Thread(() -> {
-                while (true) {
+                while (!Thread.currentThread().isInterrupted()) {
                     try {
                         if (tableManager.ensureTables()) {
                             batchService.scheduleDaily(() -> tableManager.ensureTables());
@@ -162,6 +184,7 @@ public class ClickHouseAccessLogger {
             });
             initThread.setDaemon(true);
             initThread.setName("ch-table-init");
+            this.initThread = initThread;
             initThread.start();
         }
     }
@@ -198,8 +221,25 @@ public class ClickHouseAccessLogger {
         batchService.addOrderDetail(model);
     }
 
-    /** Flushes remaining entries and shuts down thread pools. Call once on shutdown. */
+    /**
+     * Graceful shutdown — call from {@code @PreDestroy} / a shutdown hook. Synchronously flushes every
+     * queued and retry-pending row of all log types and returns when done (bounded by
+     * {@code shutdownTimeoutSeconds}). Rows ClickHouse does not take go to the fallback store; rows
+     * that cannot be saved at all are logged at ERROR with their count. Safe to call more than once;
+     * later calls do nothing. Never throws.
+     */
     public void shutdown() {
-        batchService.shutdown();
+        try {
+            Thread t = initThread;
+            if (t != null) t.interrupt(); // stop the table-init retry loop
+        } catch (Throwable ignore) {
+            // never throw to the caller
+        }
+        try {
+            batchService.shutdown();
+        } catch (Throwable t) {
+            log.error("ClickHouse logger shutdown failed ({})", AccessLogWriter.errorType(t));
+            log.debug("Shutdown failure detail", t);
+        }
     }
 }

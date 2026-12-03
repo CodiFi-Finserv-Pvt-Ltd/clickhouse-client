@@ -4,12 +4,18 @@ import java.sql.Timestamp;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,8 +41,26 @@ public class AccessLogBatchService {
     private final String          database;
     private final FallbackManager fallback; // null = disabled → in-memory retry buffer only (pre-2.2 behaviour)
 
-    private static final ExecutorService      pool      = Executors.newFixedThreadPool(5);
-    private final        ScheduledExecutorService scheduler;
+    public static final int DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 30;
+    private static final int POOL_THREADS                  = 5;
+    private static final long INTERRUPT_GRACE_MS            = 2_000L;
+    private static final AtomicInteger INSTANCES            = new AtomicInteger();
+
+    // Per instance: shutting down one logger must not affect another logger in the same JVM.
+    private final ExecutorService          pool;
+    private final ScheduledExecutorService scheduler;
+    private final int                      shutdownTimeoutSeconds;
+
+    // ---- shutdown state ----
+    private final AtomicBoolean closing             = new AtomicBoolean(false); // shutdown() started (idempotency guard)
+    private volatile boolean    queuesClosed        = false; // final flush took the queues; add*() now rejects
+    private volatile boolean    retryClosed         = false; // final flush took the retry buffers
+    private final AtomicBoolean warnedAddAfterClose = new AtomicBoolean(false);
+    private final Set<FlushTask> activeTasks        = ConcurrentHashMap.newKeySet();
+    // Used only by the thread running shutdown():
+    private long    finalDeadlineNanos;
+    private boolean finalClickHouseFailed;
+    private boolean shutdownInterrupted;
 
     private final AtomicBoolean flushing            = new AtomicBoolean(false);
     private final AtomicBoolean flushingAccessLog    = new AtomicBoolean(false);
@@ -82,6 +106,32 @@ public class AccessLogBatchService {
     public AccessLogBatchService(AccessLogCache cache, AccessLogWriter manager, int batchSize,
             int flushIntervalSeconds, String database, long maxBatchBytes, long retryBufferMaxBytes,
             FallbackManager fallback) {
+        this(cache, manager, batchSize, flushIntervalSeconds, database, maxBatchBytes, retryBufferMaxBytes,
+                fallback, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * @param shutdownTimeoutSeconds total time {@link #shutdown()} may spend waiting for ClickHouse
+     *                               (in-flight flushes plus the final flush). Once it is used up,
+     *                               remaining rows go to the fallback store, or are reported at ERROR
+     *                               when fallback is disabled. Values below 1 default to 30.
+     */
+    public AccessLogBatchService(AccessLogCache cache, AccessLogWriter manager, int batchSize,
+            int flushIntervalSeconds, String database, long maxBatchBytes, long retryBufferMaxBytes,
+            FallbackManager fallback, int shutdownTimeoutSeconds) {
+        if (shutdownTimeoutSeconds < 1) {
+            log.warn("shutdownTimeoutSeconds ({}) is invalid; defaulting to {}",
+                    shutdownTimeoutSeconds, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
+            shutdownTimeoutSeconds = DEFAULT_SHUTDOWN_TIMEOUT_SECONDS;
+        }
+        this.shutdownTimeoutSeconds = shutdownTimeoutSeconds;
+
+        int instance = INSTANCES.incrementAndGet();
+        AtomicInteger workerNo = new AtomicInteger();
+        // Non-daemon, as before (Executors default), so in-flight inserts are not cut by JVM exit.
+        this.pool = Executors.newFixedThreadPool(POOL_THREADS,
+                r -> new Thread(r, "clickhouse-flush-worker-" + instance + "-" + workerNo.incrementAndGet()));
+
         this.cache               = cache;
         this.manager             = manager;
         this.batchSize           = batchSize;
@@ -118,6 +168,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateBytes(model.getReqBody(), model.getResBody());
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getBatchList().add(model);
             cache.restQueueBytes += entryBytes;
             shouldFlush = cache.getBatchList().size() >= batchSize
@@ -132,6 +183,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateBytes(model.getReqBody(), model.getResBody());
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getAccessLogBatchList().add(model);
             cache.accessQueueBytes += entryBytes;
             shouldFlush = cache.getAccessLogBatchList().size() >= batchSize
@@ -144,6 +196,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateLoginReportBytes(model);
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getLoginReportBatchList().add(model);
             cache.loginReportQueueBytes += entryBytes;
             shouldFlush = cache.getLoginReportBatchList().size() >= batchSize
@@ -156,6 +209,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateEmailLogBytes(model);
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getEmailLogBatchList().add(model);
             cache.emailQueueBytes += entryBytes;
             shouldFlush = cache.getEmailLogBatchList().size() >= batchSize
@@ -168,6 +222,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateSmsLogBytes(model);
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getSmsLogBatchList().add(model);
             cache.smsQueueBytes += entryBytes;
             shouldFlush = cache.getSmsLogBatchList().size() >= batchSize
@@ -180,6 +235,7 @@ public class AccessLogBatchService {
         long entryBytes = estimateOrderDetailBytes(model);
         boolean shouldFlush;
         synchronized (cache) {
+            if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getOrderDetailBatchList().add(model);
             cache.orderQueueBytes += entryBytes;
             shouldFlush = cache.getOrderDetailBatchList().size() >= batchSize
@@ -191,6 +247,7 @@ public class AccessLogBatchService {
     // ---- flush: REST access log ----
 
     public void flush() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushing.compareAndSet(false, true)) return;
 
         List<RestAccessLogModel> copy;
@@ -207,7 +264,7 @@ public class AccessLogBatchService {
             cache.restQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.REST, copy, copyBytes, flushing, () -> {
             try {
                 drainRestRetry();
                 manager.insertRestAccessLogBatch(restTable(), copy);
@@ -232,6 +289,7 @@ public class AccessLogBatchService {
     // ---- flush: access log ----
 
     public void flushAccessLog() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushingAccessLog.compareAndSet(false, true)) return;
 
         List<AccessLogModel> copy;
@@ -248,7 +306,7 @@ public class AccessLogBatchService {
             cache.accessQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.ACCESS, copy, copyBytes, flushingAccessLog, () -> {
             try {
                 drainAccessRetry();
                 manager.insertAccessLogBatch(accessTable(), copy);
@@ -273,6 +331,7 @@ public class AccessLogBatchService {
     // ---- flush: login report ----
 
     public void flushLoginReport() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushingLoginReport.compareAndSet(false, true)) return;
 
         List<UserLoginReportModel> copy;
@@ -289,7 +348,7 @@ public class AccessLogBatchService {
             cache.loginReportQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.LOGIN, copy, copyBytes, flushingLoginReport, () -> {
             try {
                 drainLoginReportRetry();
                 manager.insertLoginReportBatch(loginReportTable(), copy);
@@ -314,6 +373,7 @@ public class AccessLogBatchService {
     // ---- flush: email log ----
 
     public void flushEmailLog() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushingEmailLog.compareAndSet(false, true)) return;
 
         List<EmailLogModel> copy;
@@ -330,7 +390,7 @@ public class AccessLogBatchService {
             cache.emailQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.EMAIL, copy, copyBytes, flushingEmailLog, () -> {
             try {
                 drainEmailRetry();
                 manager.insertEmailLogBatch(emailLogTable(), copy);
@@ -355,6 +415,7 @@ public class AccessLogBatchService {
     // ---- flush: sms log ----
 
     public void flushSmsLog() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushingSmsLog.compareAndSet(false, true)) return;
 
         List<SmsLogModel> copy;
@@ -371,7 +432,7 @@ public class AccessLogBatchService {
             cache.smsQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.SMS, copy, copyBytes, flushingSmsLog, () -> {
             try {
                 drainSmsRetry();
                 manager.insertSmsLogBatch(smsLogTable(), copy);
@@ -396,6 +457,7 @@ public class AccessLogBatchService {
     // ---- flush: order details ----
 
     public void flushOrderDetail() {
+        if (closing.get()) return; // shutdown() flushes everything synchronously
         if (!flushingOrderDetail.compareAndSet(false, true)) return;
 
         List<OrderDetailModel> copy;
@@ -412,7 +474,7 @@ public class AccessLogBatchService {
             cache.orderQueueBytes = 0L;
         }
 
-        pool.execute(() -> {
+        submit(LogType.ORDER, copy, copyBytes, flushingOrderDetail, () -> {
             try {
                 drainOrderRetry();
                 manager.insertOrderDetailBatch(orderDetailTable(), copy);
@@ -597,6 +659,7 @@ public class AccessLogBatchService {
 
     private void addToRestRetry(List<RestAccessLogModel> entries, long bytes) {
         synchronized (restRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.REST, entries.size()); return; }
             restRetry.addLast(new FailedBatch<>(entries, bytes));
             restRetryBytes += bytes;
             while (restRetryBytes > retryBufferMaxBytes && !restRetry.isEmpty()) {
@@ -610,6 +673,7 @@ public class AccessLogBatchService {
 
     private void addToAccessRetry(List<AccessLogModel> entries, long bytes) {
         synchronized (accessRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.ACCESS, entries.size()); return; }
             accessRetry.addLast(new FailedBatch<>(entries, bytes));
             accessRetryBytes += bytes;
             while (accessRetryBytes > retryBufferMaxBytes && !accessRetry.isEmpty()) {
@@ -623,6 +687,7 @@ public class AccessLogBatchService {
 
     private void addToLoginReportRetry(List<UserLoginReportModel> entries, long bytes) {
         synchronized (loginReportRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.LOGIN, entries.size()); return; }
             loginReportRetry.addLast(new FailedBatch<>(entries, bytes));
             loginReportRetryBytes += bytes;
             while (loginReportRetryBytes > retryBufferMaxBytes && !loginReportRetry.isEmpty()) {
@@ -636,6 +701,7 @@ public class AccessLogBatchService {
 
     private void addToEmailRetry(List<EmailLogModel> entries, long bytes) {
         synchronized (emailRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.EMAIL, entries.size()); return; }
             emailRetry.addLast(new FailedBatch<>(entries, bytes));
             emailRetryBytes += bytes;
             while (emailRetryBytes > retryBufferMaxBytes && !emailRetry.isEmpty()) {
@@ -649,6 +715,7 @@ public class AccessLogBatchService {
 
     private void addToSmsRetry(List<SmsLogModel> entries, long bytes) {
         synchronized (smsRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.SMS, entries.size()); return; }
             smsRetry.addLast(new FailedBatch<>(entries, bytes));
             smsRetryBytes += bytes;
             while (smsRetryBytes > retryBufferMaxBytes && !smsRetry.isEmpty()) {
@@ -662,6 +729,7 @@ public class AccessLogBatchService {
 
     private void addToOrderRetry(List<OrderDetailModel> entries, long bytes) {
         synchronized (orderRetry) {
+            if (retryClosed) { lostAfterShutdown(LogType.ORDER, entries.size()); return; }
             orderRetry.addLast(new FailedBatch<>(entries, bytes));
             orderRetryBytes += bytes;
             while (orderRetryBytes > retryBufferMaxBytes && !orderRetry.isEmpty()) {
@@ -770,32 +838,306 @@ public class AccessLogBatchService {
     // ---- lifecycle ----
 
     void scheduleDaily(Runnable task) {
-        scheduler.scheduleAtFixedRate(task, 24, 24, TimeUnit.HOURS);
-    }
-
-    public void shutdown() {
-        scheduler.shutdown();
-        flush();
-        flushAccessLog();
-        flushLoginReport();
-        flushEmailLog();
-        flushSmsLog();
-        flushOrderDetail();
-        pool.shutdown();
+        if (closing.get()) return;
         try {
-            if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
-                log.warn("Worker pool did not terminate cleanly within 30 s; forcing shutdown.");
-                pool.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            pool.shutdownNow();
-            log.error("Shutdown interrupted", e);
+            scheduler.scheduleAtFixedRate(task, 24, 24, TimeUnit.HOURS);
+        } catch (RejectedExecutionException e) {
+            log.debug("Daily task not scheduled — logger is shutting down");
         }
-        if (fallback != null) fallback.shutdown();
     }
 
-    // ---- inner type ----
+    /**
+     * Graceful shutdown: flushes every queued and retry-pending row of all six log types and
+     * returns only when that is done (or the time budget is used up). Safe to call more than once —
+     * later calls do nothing. Never throws.
+     *
+     * <ol>
+     *   <li>Stops the scheduler and waits for a running tick.</li>
+     *   <li>Waits for in-flight background flushes (their failures land in retry/fallback).</li>
+     *   <li>On this thread, inserts the retry buffers, never-started flush tasks and queues,
+     *       ignoring the per-type "flushing" flags.</li>
+     *   <li>Rows ClickHouse does not take go to the fallback store; rows that cannot be saved at
+     *       all are reported at ERROR with their count.</li>
+     *   <li>Stops the fallback recovery thread.</li>
+     * </ol>
+     * All waiting on ClickHouse shares one budget of {@code shutdownTimeoutSeconds}; once it is used
+     * up no new insert is started and remaining rows go straight to fallback (or are reported lost).
+     */
+    public void shutdown() {
+        if (!closing.compareAndSet(false, true)) {
+            log.debug("shutdown() already called; ignoring");
+            return;
+        }
+        try {
+            doShutdown();
+        } catch (Throwable t) {
+            log.error("ClickHouse logger shutdown failed ({}); some rows may not have been saved",
+                    AccessLogWriter.errorType(t));
+            log.debug("Shutdown failure detail", t);
+            pool.shutdownNow();
+            scheduler.shutdownNow();
+        } finally {
+            queuesClosed = true;
+            retryClosed  = true;
+            if (shutdownInterrupted) Thread.currentThread().interrupt(); // restore for the caller
+        }
+    }
+
+    private void doShutdown() {
+        finalDeadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(shutdownTimeoutSeconds);
+        log.info("ClickHouse logger shutting down — flushing pending logs (timeout {} s)", shutdownTimeoutSeconds);
+
+        if (fallback != null) fallback.stopRecovery(); // no new replay cycles; awaited at the end
+
+        // 1. Scheduler: no new ticks; let a running one finish (it can only hand work to the pool).
+        scheduler.shutdown();
+        if (!awaitUntil(scheduler, finalDeadlineNanos)) {
+            scheduler.shutdownNow();
+            log.warn("Flush scheduler did not stop within the shutdown timeout; interrupted it");
+        }
+
+        // 2. In-flight background flushes. Their failures go to fallback / the retry buffers,
+        //    which step 3 drains.
+        pool.shutdown();
+        Map<LogType, List<FailedBatch<Object>>> work = new EnumMap<>(LogType.class);
+        for (LogType t : LogType.values()) work.put(t, new ArrayList<>());
+
+        if (!awaitUntil(pool, finalDeadlineNanos)) {
+            int rows = 0;
+            for (Runnable r : pool.shutdownNow()) {
+                if (r instanceof FlushTask) {
+                    FlushTask t = (FlushTask) r;
+                    work.get(t.type).add(new FailedBatch<>(t.rows, t.bytes)); // still in memory — not lost
+                    rows += t.rows.size();
+                }
+            }
+            if (rows > 0) {
+                log.error("ClickHouse shutdown timeout ({} s) reached with {} rows still waiting for a flush "
+                        + "worker; {}", shutdownTimeoutSeconds, rows,
+                        fallback != null ? "saving them to the fallback store instead"
+                                         : "they cannot be saved (fallback is disabled)");
+            }
+            awaitUntil(pool, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(INTERRUPT_GRACE_MS));
+            int activeRows = 0;
+            int active = 0;
+            for (FlushTask t : activeTasks) { active++; activeRows += t.rows.size(); }
+            if (active > 0) {
+                log.error("ClickHouse shutdown timeout ({} s) reached: {} in-flight insert(s) with {} rows were "
+                        + "still running and were interrupted; those rows may be lost",
+                        shutdownTimeoutSeconds, active, activeRows);
+            }
+        }
+
+        // 3. Take everything still buffered: retry buffers, then queues (after any never-started tasks above).
+        retryClosed = true;
+        synchronized (restRetry)        { moveAll(restRetry, work.get(LogType.REST));          restRetryBytes = 0L; }
+        synchronized (accessRetry)      { moveAll(accessRetry, work.get(LogType.ACCESS));      accessRetryBytes = 0L; }
+        synchronized (loginReportRetry) { moveAll(loginReportRetry, work.get(LogType.LOGIN));  loginReportRetryBytes = 0L; }
+        synchronized (emailRetry)       { moveAll(emailRetry, work.get(LogType.EMAIL));        emailRetryBytes = 0L; }
+        synchronized (smsRetry)         { moveAll(smsRetry, work.get(LogType.SMS));            smsRetryBytes = 0L; }
+        synchronized (orderRetry)       { moveAll(orderRetry, work.get(LogType.ORDER));        orderRetryBytes = 0L; }
+        synchronized (cache) {
+            queuesClosed = true;
+            moveQueue(cache.getBatchList(),            cache.restQueueBytes,        work.get(LogType.REST));
+            moveQueue(cache.getAccessLogBatchList(),   cache.accessQueueBytes,      work.get(LogType.ACCESS));
+            moveQueue(cache.getLoginReportBatchList(), cache.loginReportQueueBytes, work.get(LogType.LOGIN));
+            moveQueue(cache.getEmailLogBatchList(),    cache.emailQueueBytes,       work.get(LogType.EMAIL));
+            moveQueue(cache.getSmsLogBatchList(),      cache.smsQueueBytes,         work.get(LogType.SMS));
+            moveQueue(cache.getOrderDetailBatchList(), cache.orderQueueBytes,       work.get(LogType.ORDER));
+            cache.restQueueBytes = cache.accessQueueBytes = cache.loginReportQueueBytes = 0L;
+            cache.emailQueueBytes = cache.smsQueueBytes = cache.orderQueueBytes = 0L;
+        }
+
+        // 4. Synchronous final flush on this thread.
+        long[] totals = new long[3]; // inserted, saved to fallback, lost
+        finalFlush(LogType.REST,   work.get(LogType.REST),   rows -> manager.insertRestAccessLogBatch(restTable(), cast(rows)), totals);
+        finalFlush(LogType.ACCESS, work.get(LogType.ACCESS), rows -> manager.insertAccessLogBatch(accessTable(), cast(rows)), totals);
+        finalFlush(LogType.LOGIN,  work.get(LogType.LOGIN),  rows -> manager.insertLoginReportBatch(loginReportTable(), cast(rows)), totals);
+        finalFlush(LogType.EMAIL,  work.get(LogType.EMAIL),  rows -> manager.insertEmailLogBatch(emailLogTable(), cast(rows)), totals);
+        finalFlush(LogType.SMS,    work.get(LogType.SMS),    rows -> manager.insertSmsLogBatch(smsLogTable(), cast(rows)), totals);
+        finalFlush(LogType.ORDER,  work.get(LogType.ORDER),  rows -> manager.insertOrderDetailBatch(orderDetailTable(), cast(rows)), totals);
+
+        // 5. Fallback recovery thread.
+        if (fallback != null) fallback.shutdown();
+
+        if (totals[2] > 0) {
+            log.error("ClickHouse logger shut down: {} rows could NOT be saved and are lost "
+                    + "({} inserted, {} saved to fallback){}", totals[2], totals[0], totals[1],
+                    fallback == null ? " — fallback is disabled" : "");
+        } else {
+            log.info("ClickHouse logger shut down cleanly: {} pending rows flushed ({} inserted, {} saved to fallback)",
+                    totals[0] + totals[1], totals[0], totals[1]);
+        }
+    }
+
+    @FunctionalInterface
+    private interface BatchInsert {
+        void insert(List<Object> rows) throws Exception;
+    }
+
+    /** Inserts each batch; what ClickHouse does not take goes to fallback; the rest is counted as lost. */
+    private void finalFlush(LogType type, List<FailedBatch<Object>> batches, BatchInsert insert, long[] totals) {
+        long total = 0, inserted = 0, saved = 0, lost = 0;
+        for (FailedBatch<Object> b : batches) {
+            List<Object> rows = b.entries;
+            if (rows == null || rows.isEmpty()) continue;
+            total += rows.size();
+            if (shouldTryClickHouse()) {
+                try {
+                    insert.insert(rows);
+                    inserted += rows.size();
+                    continue;
+                } catch (Throwable e) {
+                    finalClickHouseFailed = true;
+                    log.error("Final {} insert of {} rows failed during shutdown ({})",
+                            type.dir(), rows.size(), AccessLogWriter.errorType(e));
+                    log.debug("Final insert failure detail", e);
+                }
+            }
+            int left = saveToFallback(type, rows);
+            saved += rows.size() - left;
+            lost  += left;
+        }
+        if (total == 0) return;
+        totals[0] += inserted;
+        totals[1] += saved;
+        totals[2] += lost;
+        if (lost > 0) {
+            log.error("ClickHouse shutdown: {} {} rows could NOT be saved and are lost ({} inserted, {} saved to fallback){}",
+                    lost, type.dir(), inserted, saved, fallback == null ? " — fallback is disabled" : "");
+        } else {
+            log.info("ClickHouse shutdown: flushed {} {} rows ({} inserted, {} saved to fallback)",
+                    total, type.dir(), inserted, saved);
+        }
+    }
+
+    /**
+     * After the time budget is used up no new insert is started. With fallback enabled, one failed
+     * final insert also sends the rest straight to fallback (ClickHouse is likely down, and each
+     * further attempt would wait on a connection timeout).
+     */
+    private boolean shouldTryClickHouse() {
+        if (System.nanoTime() - finalDeadlineNanos >= 0) return false;
+        return fallback == null || !finalClickHouseFailed;
+    }
+
+    /** Returns how many rows could NOT be stored. Never throws. */
+    private int saveToFallback(LogType type, List<Object> rows) {
+        if (fallback == null) return rows.size();
+        try {
+            if (type == LogType.ACCESS || type == LogType.REST) fallback.logOutageRows(type, rows);
+            List<Object> left = fallback.offer(type, rows);
+            return left == null ? 0 : left.size();
+        } catch (Throwable t) {
+            log.error("Fallback write failed during shutdown for {} {} rows ({})",
+                    rows.size(), type.dir(), AccessLogWriter.errorType(t));
+            return rows.size();
+        }
+    }
+
+    /** Waits for termination until the deadline. Interrupts are remembered and re-set at the end of shutdown(). */
+    private boolean awaitUntil(ExecutorService es, long deadlineNanos) {
+        while (!es.isTerminated()) {
+            long remaining = deadlineNanos - System.nanoTime();
+            if (remaining <= 0) return false;
+            try {
+                es.awaitTermination(remaining, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException e) {
+                shutdownInterrupted = true; // keep waiting: the wait is bounded by the deadline anyway
+            }
+        }
+        return true;
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private static void moveAll(Deque retry, List<FailedBatch<Object>> out) {
+        out.addAll(retry);
+        retry.clear();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void moveQueue(List<?> queue, long bytes, List<FailedBatch<Object>> out) {
+        if (queue.isEmpty()) return;
+        out.add(new FailedBatch<>(new ArrayList<Object>(queue), bytes));
+        queue.clear();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> List<T> cast(List<Object> rows) {
+        return (List<T>) (List<?>) rows;
+    }
+
+    /** Hands a flush to the pool; if the pool is already shut down, puts the rows back in the queue. */
+    @SuppressWarnings("unchecked")
+    private void submit(LogType type, List<?> copy, long bytes, AtomicBoolean flag, Runnable body) {
+        try {
+            pool.execute(new FlushTask(type, (List<Object>) copy, bytes, body));
+        } catch (RejectedExecutionException e) {
+            requeue(type, copy, bytes);
+            flag.set(false);
+        }
+    }
+
+    @SuppressWarnings({ "unchecked", "rawtypes" })
+    private void requeue(LogType type, List<?> rows, long bytes) {
+        synchronized (cache) {
+            if (queuesClosed) {
+                lostAfterShutdown(type, rows.size());
+                return;
+            }
+            List target;
+            switch (type) {
+                case REST:   target = cache.getBatchList();            cache.restQueueBytes        += bytes; break;
+                case ACCESS: target = cache.getAccessLogBatchList();   cache.accessQueueBytes      += bytes; break;
+                case LOGIN:  target = cache.getLoginReportBatchList(); cache.loginReportQueueBytes += bytes; break;
+                case EMAIL:  target = cache.getEmailLogBatchList();    cache.emailQueueBytes       += bytes; break;
+                case SMS:    target = cache.getSmsLogBatchList();      cache.smsQueueBytes         += bytes; break;
+                default:     target = cache.getOrderDetailBatchList(); cache.orderQueueBytes       += bytes; break;
+            }
+            target.addAll(0, rows);
+        }
+    }
+
+    private void lostAfterShutdown(LogType type, int rows) {
+        log.error("ClickHouse logger is shut down: {} {} rows could NOT be saved and are lost", rows, type.dir());
+    }
+
+    /** add*() after the final flush: the row cannot be saved. Logged once, then at DEBUG. */
+    private void rejectAfterShutdown() {
+        if (warnedAddAfterClose.compareAndSet(false, true)) {
+            log.warn("ClickHouse logger is shut down; log entries added after shutdown() are dropped "
+                    + "(further drops are logged at DEBUG)");
+        } else {
+            log.debug("ClickHouse logger is shut down; log entry dropped");
+        }
+    }
+
+    // ---- inner types ----
+
+    /** A pool task that remembers its rows, so a timed-out shutdown can still save or count them. */
+    private final class FlushTask implements Runnable {
+        final LogType      type;
+        final List<Object> rows;
+        final long         bytes;
+        final Runnable     body;
+
+        FlushTask(LogType type, List<Object> rows, long bytes, Runnable body) {
+            this.type  = type;
+            this.rows  = rows;
+            this.bytes = bytes;
+            this.body  = body;
+        }
+
+        @Override
+        public void run() {
+            activeTasks.add(this);
+            try {
+                body.run();
+            } finally {
+                activeTasks.remove(this);
+            }
+        }
+    }
 
     private static class FailedBatch<T> {
         final List<T> entries;

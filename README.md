@@ -72,7 +72,7 @@ You also need a ClickHouse JDBC driver on the classpath:
 | **2.1.0** | **Login report** (third type, `addLoginReport`) using `SummingMergeTree` for auto-counted logins. **Tolerant mapping (SafeBind)** — a missing/bad field is stored as NULL and never throws. |
 | **2.2.0** | **Fallback mechanism** — on an insert failure, batches are written to **disk or S3** and a background task recovers them into ClickHouse when it's back (delete-after-confirm). Configurable, opt-in, non-breaking. |
 | **2.3.0** | **Three new types**: email logs (`addEmailLog`), SMS logs (`addSmsLog`), order details (`addOrderDetail`). **OTP masking** for email/SMS. **Decimal(18,6)** numeric fields for orders (string input auto-parsed). **Safer logging** — failure logs never print row data. **Per-row outage logging** to OpenSearch (access/rest, opt-in). |
-| **2.4.0** *(in development)* | **Configurable masking** (`MaskingConfig`) — per-project PARTIAL (`key:first:last`), FULL (`****`) and EMAIL (`j***@gmail.com`) rules, matched by exact normalized key name (no substring matches). Opt-in via a new last constructor parameter; older constructors keep today's masking. |
+| **2.4.0** *(in development)* | **Configurable masking** (`MaskingConfig`) — per-project PARTIAL (`key:first:last`), FULL (`****`) and EMAIL (`j***@gmail.com`) rules, matched by exact normalized key name (no substring matches). Opt-in via a new last constructor parameter; older constructors keep today's masking. **Reliable graceful shutdown** — `shutdown()` now synchronously flushes every queued *and* retry-pending row of all six log types (ClickHouse → fallback → ERROR with the lost count), is idempotent and never throws; each logger has its own worker pool; optional `shutdownTimeoutSeconds` (default 30) as a new last constructor parameter. |
 
 The current version is **2.3.0** and is fully backward compatible — upgrading changes nothing until you opt into the new features.
 
@@ -374,6 +374,7 @@ Set them like any field (`m.setFiller1(value)`). They are `Nullable(String)`. Ke
 - **Tables auto-created** on startup, retried if ClickHouse is down at boot.
 - **Failure logs are safe** — they print table, count, bytes and error type only, never row data (full detail at DEBUG).
 - **One mechanism at a time** + delete-after-confirm prevents duplicates.
+- **Graceful shutdown flushes everything** *(2.4.0)* — `shutdown()` (call it from `@PreDestroy`) stops the timer, waits for in-flight flushes, then on the calling thread inserts every queued and retry-pending row of all six types before returning. Rows ClickHouse won't take go to the fallback store; rows that can't be saved anywhere are logged at ERROR with their count. All waiting shares one budget, `shutdownTimeoutSeconds` (default 30) — keep it below your stop timeout (systemd `TimeoutStopSec`, k8s `terminationGracePeriodSeconds`). Calling it twice is a no-op; it never throws. A hard kill (`kill -9`, OOM-kill, power loss) runs no shutdown at all — rows still in memory are lost; only rows already in fallback files survive.
 - **Framework-agnostic** — javax or jakarta; Java 11/17/21.
 
 ---
