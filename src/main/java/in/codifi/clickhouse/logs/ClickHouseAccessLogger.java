@@ -32,6 +32,7 @@ public class ClickHouseAccessLogger {
     private static final Logger log = LoggerFactory.getLogger(ClickHouseAccessLogger.class);
 
     private final AccessLogBatchService batchService;
+    private final MaskingConfig maskingConfigRef; // closed on shutdown (stops the secret-retry thread)
     private volatile Thread             initThread; // table-init retry loop; stopped on shutdown
 
     // Default values used when shorter constructors delegate.
@@ -90,7 +91,7 @@ public class ClickHouseAccessLogger {
             boolean createTables, String database, boolean maskingEnabled,
             long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds) {
         this(ds, batchSize, flushIntervalSeconds, createTables, database, maskingEnabled,
-                maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, FallbackConfig.disabled());
+                maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, FallbackConfig.defaults());
     }
 
     // ---- 2.2.0 constructor with disk/S3 fallback ----
@@ -110,7 +111,7 @@ public class ClickHouseAccessLogger {
                 maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, fallbackConfig, null);
     }
 
-    // ---- 2.4.0 constructor with configurable masking ----
+    // ---- 2.3.1 constructor with configurable masking ----
 
     /**
      * Same as the 2.2.0 constructor, plus per-project masking rules.
@@ -129,7 +130,7 @@ public class ClickHouseAccessLogger {
                 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
     }
 
-    // ---- 2.4.0 constructor with configurable shutdown timeout ----
+    // ---- 2.3.1 constructor with configurable shutdown timeout ----
 
     /**
      * Same as the constructor above, plus the shutdown time budget.
@@ -144,9 +145,35 @@ public class ClickHouseAccessLogger {
             boolean createTables, String database, boolean maskingEnabled,
             long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
             FallbackConfig fallbackConfig, MaskingConfig maskingConfig, int shutdownTimeoutSeconds) {
+        this(ds, batchSize, flushIntervalSeconds, createTables, database, maskingEnabled,
+                maxBatchBytes, retryBufferMaxBytes, tableRetrySeconds, fallbackConfig, maskingConfig,
+                shutdownTimeoutSeconds, 0L);
+    }
+
+    // ---- 2.3.1 constructor with queue cap ----
+
+    /**
+     * Same as the constructor above, plus a cap on the in-memory queue of each log type.
+     *
+     * @param maxQueueRows  When &gt; 0, a queue that reaches this many rows is moved to the fallback
+     *                      store instead of growing further (nothing is dropped). Turning this on
+     *                      forces fallback ON for all log types, whatever {@code fallbackConfig} says.
+     *                      {@code 0} (default) = no cap.
+     */
+    public ClickHouseAccessLogger(DataSource ds, int batchSize, int flushIntervalSeconds,
+            boolean createTables, String database, boolean maskingEnabled,
+            long maxBatchBytes, long retryBufferMaxBytes, int tableRetrySeconds,
+            FallbackConfig fallbackConfig, MaskingConfig maskingConfig, int shutdownTimeoutSeconds,
+            long maxQueueRows) {
+
+        if (maxQueueRows > 0) {
+            fallbackConfig = (fallbackConfig != null ? fallbackConfig : FallbackConfig.defaults())
+                    .forceEnabledForQueueCap();
+        }
 
         if (maskingConfig != null) {
             log.info("ClickHouse body masking: {}", maskingConfig);
+            maskingConfig.init(); // fetch the hash secret during initial load (never throws)
         }
 
         int interval = flushIntervalSeconds < 1 ? 60 : flushIntervalSeconds;
@@ -154,11 +181,12 @@ public class ClickHouseAccessLogger {
             log.warn("flushIntervalSeconds ({}) is invalid; defaulting to 60", flushIntervalSeconds);
         }
 
+        this.maskingConfigRef = maskingConfig;
         AccessLogWriter writer = new AccessLogWriter(ds, maskingEnabled, maskingConfig);
         AccessLogCache  cache  = new AccessLogCache();
         FallbackManager fallback = FallbackManager.create(fallbackConfig, ds, database, maskingEnabled, maskingConfig);
         this.batchService      = new AccessLogBatchService(cache, writer, batchSize, interval,
-                database, maxBatchBytes, retryBufferMaxBytes, fallback, shutdownTimeoutSeconds);
+                database, maxBatchBytes, retryBufferMaxBytes, fallback, shutdownTimeoutSeconds, maxQueueRows);
 
         if (createTables) {
             AccessLogTableManager tableManager = new AccessLogTableManager(ds, database);
@@ -237,6 +265,7 @@ public class ClickHouseAccessLogger {
         }
         try {
             batchService.shutdown();
+            if (maskingConfigRef != null) maskingConfigRef.close();
         } catch (Throwable t) {
             log.error("ClickHouse logger shutdown failed ({})", AccessLogWriter.errorType(t));
             log.debug("Shutdown failure detail", t);

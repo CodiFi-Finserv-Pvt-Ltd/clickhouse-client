@@ -1,9 +1,11 @@
 package in.codifi.clickhouse.logs.masking;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
@@ -29,13 +31,31 @@ import org.slf4j.LoggerFactory;
  * substring matching — {@code panel}, {@code span}, {@code userId} never match {@code pan}/{@code id}.
  * If a key is in more than one list, full wins over email, and email over partial.
  *
- * <p>Key lists: missing/blank → standard defaults; {@code none} → category disabled; otherwise exactly
- * the keys listed. A malformed partial ratio is WARNed and that key is FULL-masked (fail-safe).
- * Parsing never throws.
+ * <p>Key lists: nothing is masked unless you list it (missing/blank/{@code none} → empty). The
+ * optional preset {@code india-pii} adds the old standard keys ({@link #DEFAULT_PARTIAL_KEYS} etc.).
+ * A malformed partial ratio is WARNed and that key is FULL-masked (fail-safe). Parsing never throws.
+ *
+ * <p><b>Rules</b> ({@link MaskingRule}) are the flexible form: exact key names and/or a key regex, an
+ * optional value regex, and an action — {@code partial} (keep first/last N), {@code full},
+ * {@code email} or {@code hash} (HMAC with a secret from a {@link SecretProvider}). Rules are checked
+ * in order, first match wins, before the key lists above.
  *
  * <p>Properties ({@link #fromProperties}/{@link #fromMap}):
- * {@code clickhouse.masking.enabled} (default false), {@code clickhouse.masking.partial.keys},
- * {@code clickhouse.masking.full.keys}, {@code clickhouse.masking.email.keys}.
+ * <pre>
+ * clickhouse.masking.enabled=true
+ * clickhouse.masking.preset=india-pii                  (optional)
+ * clickhouse.masking.rules=pan,aadhaar,session         (names; then per rule:)
+ * clickhouse.masking.rule.pan.key=pan,panno            exact names, any depth
+ * clickhouse.masking.rule.pan.key.regex=.*pan.*        optional, whole key, case-insensitive
+ * clickhouse.masking.rule.pan.value.regex=[A-Z]{5}[0-9]{4}[A-Z]   optional, whole value
+ * clickhouse.masking.rule.pan.action=partial           partial | full | email | hash
+ * clickhouse.masking.rule.pan.keep.first=1
+ * clickhouse.masking.rule.pan.keep.last=4
+ * clickhouse.masking.hash.secret.env=CH_HASH_SECRET    or hash.secret.file=/path ; or setSecretProvider(..)
+ * clickhouse.masking.hash.key.version=v1
+ * clickhouse.masking.hash.columns=session              whole table columns to hash
+ * </pre>
+ * Legacy lists {@code partial.keys}, {@code full.keys}, {@code email.keys} still work.
  */
 public class MaskingConfig {
 
@@ -64,6 +84,14 @@ public class MaskingConfig {
     private Set<String>        failSafeFull = new LinkedHashSet<>(); // malformed partial entries
     private Set<String>        fullKeys     = new LinkedHashSet<>();
     private Set<String>        emailKeys    = new LinkedHashSet<>();
+    private final List<MaskingRule> rules   = new ArrayList<>();
+
+    // hashing
+    private SecretProvider     secretProvider;
+    private String             hashKeyVersion = "v1";
+    private Set<String>        hashColumns  = new LinkedHashSet<>();
+    private volatile ValueHasher hasher;
+    private boolean            warnedNoSecret;
 
     /** Masking disabled, no keys. */
     public MaskingConfig() {
@@ -71,7 +99,7 @@ public class MaskingConfig {
 
     // ---- factories ----
 
-    /** Standard rules, enabled. Override any category with the setters. */
+    /** Enabled, with no keys: add rules/keys yourself (or {@link #applyPreset}). */
     public static MaskingConfig defaults() {
         return new MaskingConfig().setEnabled(true)
                 .setPartialKeys(null).setFullKeys(null).setEmailKeys(null);
@@ -101,10 +129,84 @@ public class MaskingConfig {
             c.setPartialKeys(source.apply(PREFIX + "partial.keys"));
             c.setFullKeys(source.apply(PREFIX + "full.keys"));
             c.setEmailKeys(source.apply(PREFIX + "email.keys"));
+            String preset = trimToNull(source.apply(PREFIX + "preset"));
+            if (preset != null) c.applyPreset(preset);
+            parseRules(c, source);
+            String env  = trimToNull(source.apply(PREFIX + "hash.secret.env"));
+            String file = trimToNull(source.apply(PREFIX + "hash.secret.file"));
+            if (env != null)       c.secretProvider = SecretProvider.fromEnv(env);
+            else if (file != null) c.secretProvider = SecretProvider.fromFile(file);
+            String ver = trimToNull(source.apply(PREFIX + "hash.key.version"));
+            if (ver != null) c.hashKeyVersion = ver;
+            c.setHashColumns(source.apply(PREFIX + "hash.columns"));
             return c;
         } catch (Exception e) {
             log.warn("Could not read masking config ({}); using standard rules, masking disabled", e.getMessage());
             return safeDefaultsDisabled();
+        }
+    }
+
+    private static void parseRules(MaskingConfig c, Function<String, String> source) {
+        String names = trimToNull(source.apply(PREFIX + "rules"));
+        if (names == null) return;
+        for (String raw : names.split(",")) {
+            String n = raw.trim();
+            if (n.isEmpty()) continue;
+            String p = PREFIX + "rule." + n + ".";
+            try {
+                String keys = trimToNull(source.apply(p + "key"));
+                String kre  = trimToNull(source.apply(p + "key.regex"));
+                String vre  = trimToNull(source.apply(p + "value.regex"));
+                String act  = trimToNull(source.apply(p + "action"));
+
+                MaskingRule.Action action;
+                try {
+                    action = act == null ? MaskingRule.Action.FULL : MaskingRule.Action.valueOf(act.toUpperCase(Locale.ROOT));
+                    if (act == null) log.warn("Masking rule '{}' has no action; using FULL", n);
+                } catch (IllegalArgumentException e) {
+                    log.warn("Masking rule '{}' has unknown action '{}'; using FULL", n, act);
+                    action = MaskingRule.Action.FULL;
+                }
+                int first = parseInt(source.apply(p + "keep.first"), 0, n);
+                int last  = parseInt(source.apply(p + "keep.last"), 4, n);
+
+                MaskingRule.Builder b = MaskingRule.builder(n, action).keep(first, last);
+                if (keys != null) b.keys(keys.split(","));
+                try {
+                    b.keyRegex(kre);
+                    b.valueRegex(vre);
+                } catch (java.util.regex.PatternSyntaxException e) {
+                    // Fail safe: an unusable regex must not silently expose data.
+                    if (keys != null) {
+                        log.error("Masking rule '{}' has an invalid regex ({}); its keys {} are FULL-masked instead",
+                                n, e.getDescription(), keys);
+                        c.addRule(MaskingRule.builder(n, MaskingRule.Action.FULL).keys(keys.split(",")).build());
+                    } else {
+                        log.error("Masking rule '{}' has an invalid regex ({}) and no key list; rule SKIPPED",
+                                n, e.getDescription());
+                    }
+                    continue;
+                }
+                MaskingRule rule = b.build();
+                if (!rule.hasKeyCriteria() && vre == null) {
+                    log.error("Masking rule '{}' has no key, key.regex or value.regex; rule SKIPPED", n);
+                    continue;
+                }
+                c.addRule(rule);
+            } catch (Exception e) {
+                log.error("Could not read masking rule '{}' ({}); rule SKIPPED", n, e.getMessage());
+            }
+        }
+    }
+
+    private static int parseInt(String v, int def, String rule) {
+        String t = trimToNull(v);
+        if (t == null) return def;
+        try {
+            return Math.max(0, Integer.parseInt(t));
+        } catch (NumberFormatException e) {
+            log.warn("Masking rule '{}': invalid number '{}'; using {}", rule, t, def);
+            return def;
         }
     }
 
@@ -124,7 +226,7 @@ public class MaskingConfig {
     }
 
     /**
-     * CSV of {@code key[:keepFirst:keepLast]}. Blank/null → defaults; {@code none} → disabled.
+     * CSV of {@code key[:keepFirst:keepLast]}. Blank/null/{@code none} → no keys.
      * Malformed ratios are WARNed and the key is FULL-masked instead.
      */
     public MaskingConfig setPartialKeys(String csv) {
@@ -132,7 +234,7 @@ public class MaskingConfig {
         Set<String>        bad    = new LinkedHashSet<>();
         try {
             String src = trimToNull(csv);
-            if (src == null) src = DEFAULT_PARTIAL_KEYS;
+            if (src == null) src = NONE;
             if (!src.equalsIgnoreCase(NONE)) {
                 for (String raw : src.split(",")) {
                     String entry = raw.trim();
@@ -168,21 +270,150 @@ public class MaskingConfig {
         return this;
     }
 
-    /** CSV of keys. Blank/null → defaults; {@code none} → disabled. */
+    /** CSV of keys. Blank/null/{@code none} → no keys. */
     public MaskingConfig setFullKeys(String csv) {
-        Set<String> s = parseKeySet(csv, DEFAULT_FULL_KEYS, "full.keys");
+        Set<String> s = parseKeySet(csv, NONE, "full.keys");
         if (s != null) this.fullKeys = s;
         return this;
     }
 
-    /** CSV of keys. Blank/null → defaults; {@code none} → disabled. */
+    /** CSV of keys. Blank/null/{@code none} → no keys. */
     public MaskingConfig setEmailKeys(String csv) {
-        Set<String> s = parseKeySet(csv, DEFAULT_EMAIL_KEYS, "email.keys");
+        Set<String> s = parseKeySet(csv, NONE, "email.keys");
         if (s != null) this.emailKeys = s;
         return this;
     }
 
+    /** Adds a rule (checked in the order added, before the key lists). */
+    public MaskingConfig addRule(MaskingRule rule) {
+        if (rule != null) rules.add(rule);
+        return this;
+    }
+
+    /** Supplies the hash secret (see {@link SecretProvider}). Fetched at logger start-up. */
+    public MaskingConfig setSecretProvider(SecretProvider provider) {
+        this.secretProvider = provider;
+        return this;
+    }
+
+    /** Label stored in front of each hash ({@code v1:...}) so the secret can be rotated. Default {@code v1}. */
+    public MaskingConfig setHashKeyVersion(String version) {
+        String v = trimToNull(version);
+        if (v != null) this.hashKeyVersion = v;
+        return this;
+    }
+
+    /** CSV of table column names (e.g. {@code session}) whose whole value is hashed on insert. */
+    public MaskingConfig setHashColumns(String csv) {
+        Set<String> out = new LinkedHashSet<>();
+        String src = trimToNull(csv);
+        if (src != null && !src.equalsIgnoreCase(NONE)) {
+            for (String c : src.split(",")) {
+                String t = c.trim().toLowerCase(Locale.ROOT);
+                if (!t.isEmpty()) out.add(t);
+            }
+        }
+        this.hashColumns = out;
+        return this;
+    }
+
+    /** Adds the keys of a preset to the key lists. Only {@code india-pii} exists (the old standard keys). */
+    public MaskingConfig applyPreset(String name) {
+        if (name == null || !name.trim().equalsIgnoreCase("india-pii")) {
+            log.warn("Unknown masking preset '{}' ignored (known: india-pii)", name);
+            return this;
+        }
+        MaskingConfig p = new MaskingConfig();
+        p.setPartialKeys(DEFAULT_PARTIAL_KEYS).setFullKeys(DEFAULT_FULL_KEYS).setEmailKeys(DEFAULT_EMAIL_KEYS);
+        p.partialKeys.forEach(partialKeys::putIfAbsent);
+        fullKeys.addAll(p.fullKeys);
+        emailKeys.addAll(p.emailKeys);
+        return this;
+    }
+
+    // ---- hashing ----
+
+    /**
+     * Fetches the hash secret now (once). Called by the logger at start-up so the secret is loaded
+     * during initial load; also called lazily on first use. Never throws.
+     */
+    public synchronized void init() {
+        if (hasher != null || secretProvider == null) return;
+        hasher = new ValueHasher(secretProvider, hashKeyVersion);
+    }
+
+    /** Hash of the value, or {@code ****} when no secret provider is set or the secret isn't loaded yet. */
+    public String hashValue(String value) {
+        if (value == null || value.isEmpty()) return value;
+        init();
+        ValueHasher h = hasher;
+        if (h == null) {
+            if (!warnedNoSecret) {
+                warnedNoSecret = true;
+                log.error("A masking rule/column needs hashing but no SecretProvider is configured; storing ****");
+            }
+            return ValueHasher.UNAVAILABLE;
+        }
+        return h.hash(value);
+    }
+
+    /** True when whole columns are hashed. */
+    public boolean hasColumnProtection() {
+        return enabled && !hashColumns.isEmpty();
+    }
+
+    /** Hashes the value when {@code column} is a configured hash column; otherwise returns it as-is. */
+    public String protectColumn(String column, String value) {
+        if (!enabled || value == null || column == null || hashColumns.isEmpty()) return value;
+        return hashColumns.contains(column.toLowerCase(Locale.ROOT)) ? hashValue(value) : value;
+    }
+
+    /** Stops the secret-retry thread. Called on logger shutdown. */
+    public synchronized void close() {
+        if (hasher != null) hasher.close();
+    }
+
+    // ---- resolution (used by MaskingUtil) ----
+
+    /** What to do with one value. */
+    public static final class Resolved {
+        public final MaskingRule.Action action;
+        public final int keepFirst;
+        public final int keepLast;
+
+        Resolved(MaskingRule.Action action, int keepFirst, int keepLast) {
+            this.action = action;
+            this.keepFirst = keepFirst;
+            this.keepLast = keepLast;
+        }
+    }
+
+    /**
+     * @param rawKey JSON key (or null when none), @param value the scalar as text.
+     * @return the action to apply, or null to leave the value alone. Rules first (in order), then key lists.
+     */
+    public Resolved resolve(String rawKey, String value) {
+        for (MaskingRule r : rules) {
+            if (r.matches(rawKey, value)) return new Resolved(r.action(), r.keepFirst(), r.keepLast());
+        }
+        if (rawKey == null) return null;
+        String nk = normalizeKey(rawKey);
+        switch (ruleFor(nk)) {
+            case FULL:  return new Resolved(MaskingRule.Action.FULL, 0, 0);
+            case EMAIL: return new Resolved(MaskingRule.Action.EMAIL, 0, 0);
+            case PARTIAL: {
+                int[] r = partialKeys.get(nk);
+                return r != null ? new Resolved(MaskingRule.Action.PARTIAL, r[0], r[1])
+                                 : new Resolved(MaskingRule.Action.FULL, 0, 0);
+            }
+            default:    return null;
+        }
+    }
+
     // ---- getters ----
+
+    public List<MaskingRule> getRules() { return Collections.unmodifiableList(rules); }
+    public Set<String> getHashColumns() { return Collections.unmodifiableSet(hashColumns); }
 
     public boolean isEnabled() { return enabled; }
 
@@ -241,7 +472,8 @@ public class MaskingConfig {
             p.append(k).append(':').append(v[0]).append(':').append(v[1]);
         });
         return "MaskingConfig{enabled=" + enabled + ", partial=[" + p + "], full=" + getFullKeys()
-                + ", email=" + emailKeys + "}";
+                + ", email=" + emailKeys + ", rules=" + rules
+                + ", hashColumns=" + hashColumns + ", hashSecret=" + (secretProvider != null ? "provider set" : "none") + "}";
     }
 
     // ---- helpers ----

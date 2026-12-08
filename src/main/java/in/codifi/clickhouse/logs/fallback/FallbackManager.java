@@ -58,6 +58,7 @@ public final class FallbackManager {
 
     private final FallbackStore   store;
     private final DataSource      ds;
+    private final java.util.function.BiFunction<String, String, String> columnMapper; // null = no column hashing
     private final AccessLogWriter writer;    // masks bodies when maskingEnabled
     private final AccessLogWriter rawWriter; // never masks — for files whose bodies are already masked
     private final boolean         maskingEnabled;
@@ -92,6 +93,7 @@ public final class FallbackManager {
         this.writer         = new AccessLogWriter(ds, maskingEnabled, maskingConfig);
         this.rawWriter      = new AccessLogWriter(ds, false);
         this.maskingEnabled = maskingConfig != null ? maskingConfig.isEnabled() : maskingEnabled;
+        this.columnMapper   = maskingConfig != null && maskingConfig.hasColumnProtection() ? maskingConfig::protectColumn : null;
         this.bodyMasker     = maskingConfig != null ? b -> MaskingUtil.maskJson(b, maskingConfig) : MaskingUtil::maskJson;
         this.outageLogInfo  = cfg.isOutageLogInfo();
         this.logTypes       = cfg.getLogTypes();
@@ -155,18 +157,22 @@ public final class FallbackManager {
                 return null;
             }
             if (cfg.getMaxSizeMb() == null || cfg.getMaxSizeMb() <= 0) {
-                log.warn("ClickHouse fallback enabled but {}max.size.mb is not set (> 0); using in-memory retry buffer",
-                        FallbackConfig.PREFIX);
-                return null;
+                log.info("{}max.size.mb not set; defaulting to {} MB", FallbackConfig.PREFIX, FallbackConfig.DEFAULT_MAX_SIZE_MB);
+                cfg.setMaxSizeMb(FallbackConfig.DEFAULT_MAX_SIZE_MB);
+            }
+            if (cfg.getType() == null) {
+                cfg.setType(FallbackConfig.TYPE_DISK);
             }
 
             FallbackStore store;
             String type = cfg.getType() != null ? cfg.getType().toLowerCase() : null;
             if (FallbackConfig.TYPE_DISK.equals(type)) {
                 if (cfg.getDiskBasePath() == null) {
-                    log.warn("ClickHouse fallback type=disk but {}disk.base.path is not set; using in-memory retry buffer",
-                            FallbackConfig.PREFIX);
-                    return null;
+                    // Default location: created on demand so it works with zero configuration.
+                    java.nio.file.Path def = java.nio.file.Paths.get(System.getProperty("user.dir"), FallbackConfig.DEFAULT_DISK_DIR);
+                    java.nio.file.Files.createDirectories(def);
+                    cfg.setDiskBasePath(def.toString());
+                    log.info("{}disk.base.path not set; using default {}", FallbackConfig.PREFIX, def);
                 }
                 store = new DiskFallbackStore(cfg.getDiskBasePath());
             } else if (FallbackConfig.TYPE_S3.equals(type)) {
@@ -236,7 +242,7 @@ public final class FallbackManager {
         UnaryOperator<String> bodyMapper = maskingEnabled ? bodyMasker : UnaryOperator.identity();
         for (Object row : rows) {
             try {
-                outageLog.info("ClickHouse outage {} log: {}", type.dir(), FallbackCodec.encodeRow(type, row, bodyMapper));
+                outageLog.info("ClickHouse outage {} log: {}", type.dir(), FallbackCodec.encodeRow(type, row, bodyMapper, columnMapper));
             } catch (Throwable t) {
                 log.warn("Could not write outage INFO for a {} row ({})", type.dir(), t.getClass().getSimpleName());
             }
@@ -271,10 +277,12 @@ public final class FallbackManager {
     private boolean writeFile(LogType type, String module, List<?> rows) {
         long reserved = 0L;
         try {
-            // Only access/rest carry req/res bodies; masking never applies to login/email/sms.
-            boolean masked = maskingEnabled && (type == LogType.ACCESS || type == LogType.REST);
-            UnaryOperator<String> bodyMapper = masked ? bodyMasker : UnaryOperator.identity();
-            byte[] data = FallbackCodec.encode(type, rows, masked, bodyMapper);
+            // Only access/rest carry req/res bodies. Column hashing applies to every type, so when it is
+            // on the file is "already protected" (masked=true) and replays through the non-masking writer.
+            boolean bodies = type == LogType.ACCESS || type == LogType.REST;
+            boolean masked = maskingEnabled && (bodies || columnMapper != null);
+            UnaryOperator<String> bodyMapper = masked && bodies ? bodyMasker : UnaryOperator.identity();
+            byte[] data = FallbackCodec.encode(type, rows, masked, bodyMapper, masked ? columnMapper : null);
 
             if (sizeBytes.addAndGet(data.length) > maxBytes) {
                 sizeBytes.addAndGet(-data.length);

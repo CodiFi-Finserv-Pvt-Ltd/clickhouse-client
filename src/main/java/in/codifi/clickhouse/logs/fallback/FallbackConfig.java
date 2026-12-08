@@ -11,7 +11,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Fallback-store settings. Disabled by default.
+ * Fallback-store settings. <b>Enabled by default</b> (since 2.3.1): disk store under
+ * {@code <working dir>/clickhouse-fallback}, 1024 MB cap, unless configured otherwise. Set
+ * {@code clickhouse.fallback.enabled=false} to turn it off.
  *
  * <p>Build it with the fluent setters, or let the producer/consumer hand over its own
  * configuration via {@link #fromProperties(Properties)} / {@link #fromMap(Map)}, which read the
@@ -27,7 +29,10 @@ public class FallbackConfig {
     public static final String TYPE_DISK = "disk";
     public static final String TYPE_S3   = "s3";
 
-    private boolean      enabled                 = false;
+    public static final long   DEFAULT_MAX_SIZE_MB = 1024L;
+    public static final String DEFAULT_DISK_DIR    = "clickhouse-fallback";
+
+    private boolean      enabled                 = true;
     private String       type;
     private Long         maxSizeMb;
     private int          recoveryIntervalSeconds = 300;
@@ -46,17 +51,23 @@ public class FallbackConfig {
 
     // ---- factories ----
 
+    /** Explicitly off: failed batches use only the in-memory retry buffer. */
     public static FallbackConfig disabled() {
+        return new FallbackConfig().setEnabled(false);
+    }
+
+    /** Default: enabled, disk store in the working directory, 1024 MB cap, access+rest. */
+    public static FallbackConfig defaults() {
         return new FallbackConfig();
     }
 
     public static FallbackConfig fromProperties(Properties props) {
-        if (props == null) return disabled();
+        if (props == null) return defaults();
         return parse(props::getProperty);
     }
 
     public static FallbackConfig fromMap(Map<String, ?> map) {
-        if (map == null) return disabled();
+        if (map == null) return defaults();
         return parse(k -> {
             Object v = map.get(k);
             return v != null ? v.toString() : null;
@@ -66,7 +77,7 @@ public class FallbackConfig {
     private static FallbackConfig parse(Function<String, String> source) {
         FallbackConfig c = new FallbackConfig();
         try {
-            c.enabled                 = parseBoolean(source, "enabled", false);
+            c.enabled                 = parseBoolean(source, "enabled", true);
             c.type                    = trimToNull(source.apply(PREFIX + "type"));
             c.maxSizeMb               = parseLong(source, "max.size.mb");
             Long interval             = parseLong(source, "recovery.interval.seconds");
@@ -87,6 +98,17 @@ public class FallbackConfig {
             return disabled();
         }
         return c;
+    }
+
+    /**
+     * Used when {@code max.queue.rows} is on: the queue overflows into the fallback store, so
+     * fallback is switched on (all log types) whatever the configuration says.
+     */
+    public FallbackConfig forceEnabledForQueueCap() {
+        if (!enabled) log.warn("{}enabled=false overridden: clickhouse.max.queue.rows is on, so fallback is required", PREFIX);
+        this.enabled = true;
+        this.logTypes = EnumSet.allOf(LogType.class);
+        return this;
     }
 
     // ---- fluent setters ----

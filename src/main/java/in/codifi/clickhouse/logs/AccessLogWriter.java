@@ -58,6 +58,23 @@ public class AccessLogWriter {
         return maskingConfig != null ? MaskingUtil.maskJson(body, maskingConfig) : MaskingUtil.maskJson(body);
     }
 
+
+    /** Applies column hashing (when configured) before binding a string column. */
+    private SafeBind.ValueSupplier<String> protect(SafeBind.ValueSupplier<String> supplier, String column) {
+        if (maskingConfig == null || !maskingConfig.hasColumnProtection()) return supplier;
+        return () -> maskingConfig.protectColumn(column, supplier.get());
+    }
+
+    private void bindString(PreparedStatement ps, int idx, SafeBind.ValueSupplier<String> supplier,
+            String table, String column) throws java.sql.SQLException {
+        SafeBind.bindString(ps, idx, protect(supplier, column), table, column);
+    }
+
+    private void bindNullableString(PreparedStatement ps, int idx, SafeBind.ValueSupplier<String> supplier,
+            String table, String column) throws java.sql.SQLException {
+        SafeBind.bindNullableString(ps, idx, protect(supplier, column), table, column);
+    }
+
     // -----------------------------------------------------------------
     // tbl_rest_access_log  — 18 INSERT cols; latency_ms is MATERIALIZED
     //
@@ -115,35 +132,35 @@ public class AccessLogWriter {
         Timestamp inT  = entry.getInTime()  != null ? entry.getInTime()  : now;
         Timestamp outT = entry.getOutTime() != null ? entry.getOutTime() : inT;
 
-        SafeBind.bindString(ps, i++, entry::getUserId, tableName, "user_id");                 //  1
-        SafeBind.bindNullableString(ps, i++, entry::getUcc, tableName, "ucc");                 //  2
-        SafeBind.bindNullableString(ps, i++, entry::getModule, tableName, "module");           //  3
-        SafeBind.bindNullableString(ps, i++, entry::getDeviceId, tableName, "device_id");       //  4
-        SafeBind.bindNullableString(ps, i++, entry::getMethod, tableName, "method");            //  5
+        bindString(ps, i++, entry::getUserId, tableName, "user_id");                 //  1
+        bindNullableString(ps, i++, entry::getUcc, tableName, "ucc");                 //  2
+        bindNullableString(ps, i++, entry::getModule, tableName, "module");           //  3
+        bindNullableString(ps, i++, entry::getDeviceId, tableName, "device_id");       //  4
+        bindNullableString(ps, i++, entry::getMethod, tableName, "method");            //  5
         SafeBind.bindNullableInt(ps, i++, entry::getStatusCode, tableName, "status_code");      //  6
-        SafeBind.bindString(ps, i++, entry::getUrl, tableName, "url");                          //  7
-        SafeBind.bindNullableString(ps, i++, entry::getReqId, tableName, "req_id");             //  8
+        bindString(ps, i++, entry::getUrl, tableName, "url");                          //  7
+        bindNullableString(ps, i++, entry::getReqId, tableName, "req_id");             //  8
 
         String req = entry.getReqBody();
         req = maskBody(req);
         final String reqFinal = req;
-        SafeBind.bindString(ps, i++, () -> reqFinal, tableName, "req_body");                    //  9
+        bindString(ps, i++, () -> reqFinal, tableName, "req_body");                    //  9
 
         String res = entry.getResBody();
         res = maskBody(res);
         final String resFinal = res;
-        SafeBind.bindString(ps, i++, () -> resFinal, tableName, "res_body");                     // 10
+        bindString(ps, i++, () -> resFinal, tableName, "res_body");                     // 10
 
         ps.setTimestamp(i++, inT);                                    // 11  in_time
         ps.setTimestamp(i++, outT);                                   // 12  out_time
         // latency_ms MATERIALIZED — skipped
 
         SafeBind.bindNullableLong(ps, i++, entry::getTotalTime, tableName, "total_time");        // 13
-        SafeBind.bindNullableString(ps, i++, entry::getVendor, tableName, "vendor");             // 14
-        SafeBind.bindNullableString(ps, i++, entry::getSource, tableName, "source");             // 15
-        SafeBind.bindNullableString(ps, i++, entry::getFiller1, tableName, "filler1");           // 16
-        SafeBind.bindNullableString(ps, i++, entry::getFiller2, tableName, "filler2");           // 17
-        SafeBind.bindNullableString(ps, i++, entry::getPodId, tableName, "pod_id");              // 18
+        bindNullableString(ps, i++, entry::getVendor, tableName, "vendor");             // 14
+        bindNullableString(ps, i++, entry::getSource, tableName, "source");             // 15
+        bindNullableString(ps, i++, entry::getFiller1, tableName, "filler1");           // 16
+        bindNullableString(ps, i++, entry::getFiller2, tableName, "filler2");           // 17
+        bindNullableString(ps, i++, entry::getPodId, tableName, "pod_id");              // 18
     }
 
     // -----------------------------------------------------------------
@@ -206,40 +223,40 @@ public class AccessLogWriter {
         Timestamp inT  = m.getInTime()  != null ? m.getInTime()  : now;
         Timestamp outT = m.getOutTime() != null ? m.getOutTime() : inT;
 
-        SafeBind.bindString(statement, i++, m::getUserId, tableName, "user_id");                //  1
-        SafeBind.bindNullableString(statement, i++, m::getUcc, tableName, "ucc");                //  2
-        SafeBind.bindString(statement, i++, m::getUri, tableName, "uri");                        //  3
-        SafeBind.bindNullableString(statement, i++, m::getModule, tableName, "module");          //  4
-        SafeBind.bindNullableString(statement, i++, m::getMethod, tableName, "method");          //  5
+        bindString(statement, i++, m::getUserId, tableName, "user_id");                //  1
+        bindNullableString(statement, i++, m::getUcc, tableName, "ucc");                //  2
+        bindString(statement, i++, m::getUri, tableName, "uri");                        //  3
+        bindNullableString(statement, i++, m::getModule, tableName, "module");          //  4
+        bindNullableString(statement, i++, m::getMethod, tableName, "method");          //  5
         SafeBind.bindNullableInt(statement, i++, m::getStatusCode, tableName, "status_code");     //  6
-        SafeBind.bindNullableString(statement, i++, m::getSource, tableName, "source");           //  7
+        bindNullableString(statement, i++, m::getSource, tableName, "source");           //  7
 
         String reqBody = m.getReqBody();
         reqBody = maskBody(reqBody);
         final String reqFinal = reqBody;
-        SafeBind.bindString(statement, i++, () -> reqFinal, tableName, "req_body");               //  8
+        bindString(statement, i++, () -> reqFinal, tableName, "req_body");               //  8
 
         String resBody = m.getResBody();
         resBody = maskBody(resBody);
         final String resFinal = resBody;
-        SafeBind.bindString(statement, i++, () -> resFinal, tableName, "res_body");                //  9
+        bindString(statement, i++, () -> resFinal, tableName, "res_body");                //  9
 
-        SafeBind.bindNullableString(statement, i++, m::getDeviceIp, tableName, "device_ip");       // 10
-        SafeBind.bindNullableString(statement, i++, m::getDeviceId, tableName, "device_id");       // 11
-        SafeBind.bindNullableString(statement, i++, m::getReqId, tableName, "req_id");             // 12
-        SafeBind.bindNullableString(statement, i++, m::getUserAgent, tableName, "user_agent");     // 13
-        SafeBind.bindNullableString(statement, i++, m::getDomain, tableName, "domain");            // 14
-        SafeBind.bindNullableString(statement, i++, m::getContentType, tableName, "content_type"); // 15
-        SafeBind.bindNullableString(statement, i++, m::getSession, tableName, "session");          // 16
+        bindNullableString(statement, i++, m::getDeviceIp, tableName, "device_ip");       // 10
+        bindNullableString(statement, i++, m::getDeviceId, tableName, "device_id");       // 11
+        bindNullableString(statement, i++, m::getReqId, tableName, "req_id");             // 12
+        bindNullableString(statement, i++, m::getUserAgent, tableName, "user_agent");     // 13
+        bindNullableString(statement, i++, m::getDomain, tableName, "domain");            // 14
+        bindNullableString(statement, i++, m::getContentType, tableName, "content_type"); // 15
+        bindNullableString(statement, i++, m::getSession, tableName, "session");          // 16
 
         statement.setTimestamp(i++, inT);                              // 17  in_time
         statement.setTimestamp(i++, outT);                             // 18  out_time
         // latency_ms MATERIALIZED — skipped
 
-        SafeBind.bindNullableString(statement, i++, m::getVendor, tableName, "vendor");            // 19
-        SafeBind.bindNullableString(statement, i++, m::getFiller1, tableName, "filler1");           // 20
-        SafeBind.bindNullableString(statement, i++, m::getFiller2, tableName, "filler2");           // 21
-        SafeBind.bindNullableString(statement, i++, m::getPodId, tableName, "pod_id");              // 22
+        bindNullableString(statement, i++, m::getVendor, tableName, "vendor");            // 19
+        bindNullableString(statement, i++, m::getFiller1, tableName, "filler1");           // 20
+        bindNullableString(statement, i++, m::getFiller2, tableName, "filler2");           // 21
+        bindNullableString(statement, i++, m::getPodId, tableName, "pod_id");              // 22
     }
 
     // -----------------------------------------------------------------
@@ -285,9 +302,9 @@ public class AccessLogWriter {
     private void bindLoginReportRow(PreparedStatement ps, String tableName, UserLoginReportModel entry)
             throws Exception {
         int i = 1;
-        SafeBind.bindString(ps, i++, entry::getUserId, tableName, "user_id");           //  1
-        SafeBind.bindString(ps, i++, entry::getSource, tableName, "source");            //  2
-        SafeBind.bindNullableString(ps, i++, entry::getVendor, tableName, "vendor");     //  3
+        bindString(ps, i++, entry::getUserId, tableName, "user_id");           //  1
+        bindString(ps, i++, entry::getSource, tableName, "source");            //  2
+        bindNullableString(ps, i++, entry::getVendor, tableName, "vendor");     //  3
         SafeBind.bindInt(ps, i++, entry::getVisitors, tableName, "visitors");            //  4
     }
 
@@ -339,19 +356,19 @@ public class AccessLogWriter {
     private void bindEmailLogRow(PreparedStatement ps, String tableName, EmailLogModel entry)
             throws Exception {
         int i = 1;
-        SafeBind.bindString(ps, i++, entry::getUserId, tableName, "user_id");                 //  1
-        SafeBind.bindNullableString(ps, i++, entry::getEmail, tableName, "email");             //  2
-        SafeBind.bindNullableString(ps, i++, () -> MaskingUtil.maskOtp(entry.getOtp()), tableName, "otp"); //  3
-        SafeBind.bindNullableString(ps, i++, entry::getEmailHost, tableName, "email_host");    //  4
-        SafeBind.bindNullableString(ps, i++, entry::getEmailPort, tableName, "email_port");    //  5
-        SafeBind.bindNullableString(ps, i++, entry::getEmailFrom, tableName, "email_from");    //  6
-        SafeBind.bindString(ps, i++, entry::getEmailSubject, tableName, "email_subject");      //  7
-        SafeBind.bindString(ps, i++, entry::getEmailContent, tableName, "email_content");      //  8
-        SafeBind.bindString(ps, i++, entry::getEmailResponse, tableName, "email_response");    //  9
-        SafeBind.bindNullableString(ps, i++, entry::getEmailStatus, tableName, "email_status"); // 10
-        SafeBind.bindNullableString(ps, i++, entry::getCreatedBy, tableName, "created_by");    // 11
-        SafeBind.bindNullableString(ps, i++, entry::getSource, tableName, "source");           // 12
-        SafeBind.bindNullableString(ps, i++, entry::getFiller, tableName, "filler");           // 13
+        bindString(ps, i++, entry::getUserId, tableName, "user_id");                 //  1
+        bindNullableString(ps, i++, entry::getEmail, tableName, "email");             //  2
+        bindNullableString(ps, i++, () -> MaskingUtil.maskOtp(entry.getOtp()), tableName, "otp"); //  3
+        bindNullableString(ps, i++, entry::getEmailHost, tableName, "email_host");    //  4
+        bindNullableString(ps, i++, entry::getEmailPort, tableName, "email_port");    //  5
+        bindNullableString(ps, i++, entry::getEmailFrom, tableName, "email_from");    //  6
+        bindString(ps, i++, entry::getEmailSubject, tableName, "email_subject");      //  7
+        bindString(ps, i++, entry::getEmailContent, tableName, "email_content");      //  8
+        bindString(ps, i++, entry::getEmailResponse, tableName, "email_response");    //  9
+        bindNullableString(ps, i++, entry::getEmailStatus, tableName, "email_status"); // 10
+        bindNullableString(ps, i++, entry::getCreatedBy, tableName, "created_by");    // 11
+        bindNullableString(ps, i++, entry::getSource, tableName, "source");           // 12
+        bindNullableString(ps, i++, entry::getFiller, tableName, "filler");           // 13
     }
 
     // -----------------------------------------------------------------
@@ -401,16 +418,16 @@ public class AccessLogWriter {
     private void bindSmsLogRow(PreparedStatement ps, String tableName, SmsLogModel entry)
             throws Exception {
         int i = 1;
-        SafeBind.bindString(ps, i++, entry::getUserId, tableName, "user_id");                       //  1
-        SafeBind.bindNullableString(ps, i++, entry::getMobile, tableName, "mobile");                 //  2
-        SafeBind.bindNullableString(ps, i++, () -> MaskingUtil.maskOtp(entry.getOtp()), tableName, "otp"); //  3
-        SafeBind.bindString(ps, i++, entry::getUrl, tableName, "url");                               //  4
-        SafeBind.bindString(ps, i++, entry::getRequestMessage, tableName, "request_message");        //  5
-        SafeBind.bindString(ps, i++, entry::getResponseMessage, tableName, "response_message");      //  6
-        SafeBind.bindNullableString(ps, i++, entry::getSentStatus, tableName, "sent_status");        //  7
-        SafeBind.bindNullableString(ps, i++, entry::getCreatedBy, tableName, "created_by");          //  8
-        SafeBind.bindNullableString(ps, i++, entry::getSource, tableName, "source");                 //  9
-        SafeBind.bindNullableString(ps, i++, entry::getFiller, tableName, "filler");                 // 10
+        bindString(ps, i++, entry::getUserId, tableName, "user_id");                       //  1
+        bindNullableString(ps, i++, entry::getMobile, tableName, "mobile");                 //  2
+        bindNullableString(ps, i++, () -> MaskingUtil.maskOtp(entry.getOtp()), tableName, "otp"); //  3
+        bindString(ps, i++, entry::getUrl, tableName, "url");                               //  4
+        bindString(ps, i++, entry::getRequestMessage, tableName, "request_message");        //  5
+        bindString(ps, i++, entry::getResponseMessage, tableName, "response_message");      //  6
+        bindNullableString(ps, i++, entry::getSentStatus, tableName, "sent_status");        //  7
+        bindNullableString(ps, i++, entry::getCreatedBy, tableName, "created_by");          //  8
+        bindNullableString(ps, i++, entry::getSource, tableName, "source");                 //  9
+        bindNullableString(ps, i++, entry::getFiller, tableName, "filler");                 // 10
     }
 
     // -----------------------------------------------------------------
@@ -464,58 +481,58 @@ public class AccessLogWriter {
 
     private void bindOrderDetailRow(PreparedStatement ps, String t, OrderDetailModel e) throws Exception {
         int i = 1;
-        SafeBind.bindString(ps, i++, e::getUserId, t, "user_id");                                     //  1
-        SafeBind.bindNullableString(ps, i++, e::getAccId, t, "acc_id");                               //  2
-        SafeBind.bindNullableString(ps, i++, e::getUser, t, "user");                                  //  3
-        SafeBind.bindNullableString(ps, i++, e::getToken, t, "token");                                //  4
-        SafeBind.bindNullableString(ps, i++, e::getExchange, t, "exchange");                          //  5
-        SafeBind.bindNullableString(ps, i++, e::getTradingSymbol, t, "trading_symbol");               //  6
-        SafeBind.bindNullableString(ps, i++, e::getAction, t, "action");                              //  7
-        SafeBind.bindNullableString(ps, i++, e::getTransType, t, "trans_type");                       //  8
-        SafeBind.bindNullableString(ps, i++, e::getProduct, t, "product");                            //  9
-        SafeBind.bindNullableString(ps, i++, e::getValidity, t, "validity");                          // 10
-        SafeBind.bindNullableString(ps, i++, e::getPrcType, t, "prc_type");                           // 11
-        SafeBind.bindNullableString(ps, i++, e::getOrderType, t, "order_type");                       // 12
-        SafeBind.bindNullableString(ps, i++, e::getCustomerFirm, t, "customer_firm");                 // 13
+        bindString(ps, i++, e::getUserId, t, "user_id");                                     //  1
+        bindNullableString(ps, i++, e::getAccId, t, "acc_id");                               //  2
+        bindNullableString(ps, i++, e::getUser, t, "user");                                  //  3
+        bindNullableString(ps, i++, e::getToken, t, "token");                                //  4
+        bindNullableString(ps, i++, e::getExchange, t, "exchange");                          //  5
+        bindNullableString(ps, i++, e::getTradingSymbol, t, "trading_symbol");               //  6
+        bindNullableString(ps, i++, e::getAction, t, "action");                              //  7
+        bindNullableString(ps, i++, e::getTransType, t, "trans_type");                       //  8
+        bindNullableString(ps, i++, e::getProduct, t, "product");                            //  9
+        bindNullableString(ps, i++, e::getValidity, t, "validity");                          // 10
+        bindNullableString(ps, i++, e::getPrcType, t, "prc_type");                           // 11
+        bindNullableString(ps, i++, e::getOrderType, t, "order_type");                       // 12
+        bindNullableString(ps, i++, e::getCustomerFirm, t, "customer_firm");                 // 13
         SafeBind.bindNullableDecimal(ps, i++, e::getQty, t, "qty", 18, 6);                            // 14
         SafeBind.bindNullableDecimal(ps, i++, e::getPrice, t, "price", 18, 6);                        // 15
         SafeBind.bindNullableDecimal(ps, i++, e::getTriggerPrice, t, "trigger_price", 18, 6);         // 16
         SafeBind.bindNullableDecimal(ps, i++, e::getDiscQty, t, "disc_qty", 18, 6);                   // 17
         SafeBind.bindNullableDecimal(ps, i++, e::getCancelledSize, t, "cancelled_size", 18, 6);       // 18
         SafeBind.bindNullableDecimal(ps, i++, e::getMktProtectionPrice, t, "mkt_protection_price", 18, 6); // 19
-        SafeBind.bindNullableString(ps, i++, e::getOrderNo, t, "order_no");                           // 20
+        bindNullableString(ps, i++, e::getOrderNo, t, "order_no");                           // 20
         SafeBind.bindNullableDecimal(ps, i++, e::getTarget, t, "target", 18, 6);                      // 21
         SafeBind.bindNullableDecimal(ps, i++, e::getStopLossValue, t, "stop_loss_value", 18, 6);      // 22
         SafeBind.bindNullableDecimal(ps, i++, e::getTrailingStopLoss, t, "trailing_stop_loss", 18, 6); // 23
         SafeBind.bindNullableDecimal(ps, i++, e::getTickSize, t, "tick_size", 18, 6);                 // 24
-        SafeBind.bindNullableString(ps, i++, e::getLtpOrAtp, t, "ltp_or_atp");                        // 25
-        SafeBind.bindNullableString(ps, i++, e::getSqrOffAbsOrTick, t, "sqr_off_abs_or_tick");        // 26
-        SafeBind.bindNullableString(ps, i++, e::getSlabsOrTick, t, "slabs_or_tick");                  // 27
-        SafeBind.bindNullableString(ps, i++, e::getTrailTickYesNo, t, "trail_tick_yes_no");           // 28
-        SafeBind.bindNullableString(ps, i++, e::getClassification, t, "classification");              // 29
-        SafeBind.bindNullableString(ps, i++, e::getVendorCode, t, "vendor_code");                     // 30
-        SafeBind.bindNullableString(ps, i++, e::getFlagToAddCategory, t, "flag_to_add_category");     // 31
-        SafeBind.bindNullableString(ps, i++, e::getOrderCriteria, t, "order_criteria");               // 32
-        SafeBind.bindNullableString(ps, i++, e::getPosSqrOffFlag, t, "pos_sqr_off_flag");             // 33
-        SafeBind.bindNullableString(ps, i++, e::getAlgoId, t, "algo_id");                             // 34
-        SafeBind.bindNullableString(ps, i++, e::getOrderTag, t, "order_tag");                         // 35
-        SafeBind.bindNullableString(ps, i++, e::getComments, t, "comments");                          // 36
-        SafeBind.bindNullableString(ps, i++, e::getSource, t, "source");                              // 37
-        SafeBind.bindNullableString(ps, i++, e::getMethod, t, "method");                              // 38
-        SafeBind.bindNullableString(ps, i++, e::getModule, t, "module");                              // 39
-        SafeBind.bindNullableString(ps, i++, e::getDeviceIp, t, "device_ip");                         // 40
-        SafeBind.bindNullableString(ps, i++, e::getDeviceId, t, "device_id");                         // 41
-        SafeBind.bindNullableString(ps, i++, e::getStatus, t, "status");                              // 42
-        SafeBind.bindNullableString(ps, i++, e::getRejReason, t, "rej_reason");                       // 43
+        bindNullableString(ps, i++, e::getLtpOrAtp, t, "ltp_or_atp");                        // 25
+        bindNullableString(ps, i++, e::getSqrOffAbsOrTick, t, "sqr_off_abs_or_tick");        // 26
+        bindNullableString(ps, i++, e::getSlabsOrTick, t, "slabs_or_tick");                  // 27
+        bindNullableString(ps, i++, e::getTrailTickYesNo, t, "trail_tick_yes_no");           // 28
+        bindNullableString(ps, i++, e::getClassification, t, "classification");              // 29
+        bindNullableString(ps, i++, e::getVendorCode, t, "vendor_code");                     // 30
+        bindNullableString(ps, i++, e::getFlagToAddCategory, t, "flag_to_add_category");     // 31
+        bindNullableString(ps, i++, e::getOrderCriteria, t, "order_criteria");               // 32
+        bindNullableString(ps, i++, e::getPosSqrOffFlag, t, "pos_sqr_off_flag");             // 33
+        bindNullableString(ps, i++, e::getAlgoId, t, "algo_id");                             // 34
+        bindNullableString(ps, i++, e::getOrderTag, t, "order_tag");                         // 35
+        bindNullableString(ps, i++, e::getComments, t, "comments");                          // 36
+        bindNullableString(ps, i++, e::getSource, t, "source");                              // 37
+        bindNullableString(ps, i++, e::getMethod, t, "method");                              // 38
+        bindNullableString(ps, i++, e::getModule, t, "module");                              // 39
+        bindNullableString(ps, i++, e::getDeviceIp, t, "device_ip");                         // 40
+        bindNullableString(ps, i++, e::getDeviceId, t, "device_id");                         // 41
+        bindNullableString(ps, i++, e::getStatus, t, "status");                              // 42
+        bindNullableString(ps, i++, e::getRejReason, t, "rej_reason");                       // 43
         SafeBind.bindNullableInt8(ps, i++, e::getActiveStatus, t, "active_status");                   // 44
         // created_on DEFAULT now() — skipped
-        SafeBind.bindNullableString(ps, i++, e::getCreatedBy, t, "created_by");                       // 45
-        SafeBind.bindNullableString(ps, i++, e::getAppCode, t, "app_code");                           // 46
-        SafeBind.bindNullableString(ps, i++, e::getSourcePlatform, t, "source_platform");             // 47
-        SafeBind.bindNullableString(ps, i++, e::getFiller1, t, "filler1");                            // 48
-        SafeBind.bindNullableString(ps, i++, e::getFiller2, t, "filler2");                            // 49
-        SafeBind.bindNullableString(ps, i++, e::getFiller3, t, "filler3");                            // 50
-        SafeBind.bindNullableString(ps, i++, e::getFiller4, t, "filler4");                            // 51
+        bindNullableString(ps, i++, e::getCreatedBy, t, "created_by");                       // 45
+        bindNullableString(ps, i++, e::getAppCode, t, "app_code");                           // 46
+        bindNullableString(ps, i++, e::getSourcePlatform, t, "source_platform");             // 47
+        bindNullableString(ps, i++, e::getFiller1, t, "filler1");                            // 48
+        bindNullableString(ps, i++, e::getFiller2, t, "filler2");                            // 49
+        bindNullableString(ps, i++, e::getFiller3, t, "filler3");                            // 50
+        bindNullableString(ps, i++, e::getFiller4, t, "filler4");                            // 51
     }
 
     /**

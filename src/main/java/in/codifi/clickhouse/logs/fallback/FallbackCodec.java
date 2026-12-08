@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.UnaryOperator;
 
 import org.json.simple.JSONObject;
@@ -54,6 +56,12 @@ final class FallbackCodec {
     /** {@code bodyMapper} is applied to req/res bodies (masking, or identity). */
     @SuppressWarnings("unchecked")
     static byte[] encode(LogType type, List<?> rows, boolean masked, UnaryOperator<String> bodyMapper) {
+        return encode(type, rows, masked, bodyMapper, null);
+    }
+
+    /** {@code columnMapper(column, value)} hashes whole columns (null = none); columns are the snake_case table names. */
+    static byte[] encode(LogType type, List<?> rows, boolean masked, UnaryOperator<String> bodyMapper,
+            BiFunction<String, String, String> columnMapper) {
         StringBuilder sb = new StringBuilder();
         JSONObject header = new JSONObject();
         header.put("_fallback", FORMAT_VERSION);
@@ -72,6 +80,7 @@ final class FallbackCodec {
                 case ORDER:  o = encodeOrder((OrderDetailModel) row);              break;
                 default:     o = encodeLogin((UserLoginReportModel) row);          break;
             }
+            applyColumnMapper(o, columnMapper);
             sb.append(o.toJSONString()).append('\n');
         }
         return sb.toString().getBytes(StandardCharsets.UTF_8);
@@ -79,10 +88,30 @@ final class FallbackCodec {
 
     /** One access/rest row as a single-line JSON string, same fields as a fallback file row. */
     static String encodeRow(LogType type, Object row, UnaryOperator<String> bodyMapper) {
+        return encodeRow(type, row, bodyMapper, null);
+    }
+
+    static String encodeRow(LogType type, Object row, UnaryOperator<String> bodyMapper,
+            BiFunction<String, String, String> columnMapper) {
+        JSONObject o;
         switch (type) {
-            case ACCESS: return encodeAccess((AccessLogModel) row, bodyMapper).toJSONString();
-            case REST:   return encodeRest((RestAccessLogModel) row, bodyMapper).toJSONString();
+            case ACCESS: o = encodeAccess((AccessLogModel) row, bodyMapper); break;
+            case REST:   o = encodeRest((RestAccessLogModel) row, bodyMapper); break;
             default:     throw new IllegalArgumentException("encodeRow supports access/rest only");
+        }
+        applyColumnMapper(o, columnMapper);
+        return o.toJSONString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyColumnMapper(JSONObject o, BiFunction<String, String, String> columnMapper) {
+        if (columnMapper == null) return;
+        for (Object e : o.entrySet()) {
+            Map.Entry<Object, Object> en = (Map.Entry<Object, Object>) e;
+            if (en.getValue() instanceof String) {
+                String col = String.valueOf(en.getKey()).replaceAll("([a-z0-9])([A-Z])", "$1_$2").toLowerCase();
+                en.setValue(columnMapper.apply(col, (String) en.getValue()));
+            }
         }
     }
 

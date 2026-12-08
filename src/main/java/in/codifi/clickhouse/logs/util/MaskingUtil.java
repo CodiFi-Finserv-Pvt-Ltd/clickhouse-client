@@ -95,7 +95,7 @@ public class MaskingUtil {
     }
 
     // =================================================================
-    // 2.4.0 configurable masking (MaskingConfig). The legacy maskJson(String) above is unchanged
+    // 2.3.1 configurable masking (MaskingConfig). The legacy maskJson(String) above is unchanged
     // and still used by loggers built without a MaskingConfig.
     // =================================================================
 
@@ -128,7 +128,7 @@ public class MaskingUtil {
         }
     }
 
-    /** @param inherited normalized key whose rule applies to scalar array elements, or null */
+    /** @param inherited key of the enclosing array (its scalar elements are checked against that key), or null */
     @SuppressWarnings("unchecked")
     private static void walk(Object node, MaskingConfig cfg, String inherited, boolean[] changed) {
         if (node instanceof JSONObject) {
@@ -136,15 +136,17 @@ public class MaskingUtil {
                 Map.Entry<Object, Object> e = (Map.Entry<Object, Object>) o;
                 Object value = e.getValue();
                 if (value == null) continue;
-                String nk = MaskingConfig.normalizeKey(String.valueOf(e.getKey()));
-                MaskingConfig.Rule rule = cfg.ruleFor(nk);
+                String key = String.valueOf(e.getKey());
                 if (value instanceof JSONObject) {
                     walk(value, cfg, null, changed);
                 } else if (value instanceof JSONArray) {
-                    walk(value, cfg, rule != MaskingConfig.Rule.NONE ? nk : null, changed);
-                } else if (rule != MaskingConfig.Rule.NONE) {
-                    e.setValue(apply(rule, nk, value.toString(), cfg));
-                    changed[0] = true;
+                    walk(value, cfg, key, changed);
+                } else {
+                    MaskingConfig.Resolved r = cfg.resolve(key, value.toString());
+                    if (r != null) {
+                        e.setValue(apply(r, value.toString(), cfg));
+                        changed[0] = true;
+                    }
                 }
             }
         } else if (node instanceof JSONArray) {
@@ -156,23 +158,24 @@ public class MaskingUtil {
                     walk(el, cfg, null, changed);
                 } else if (el instanceof JSONArray) {
                     walk(el, cfg, inherited, changed);
-                } else if (inherited != null) {
-                    arr.set(i, apply(cfg.ruleFor(inherited), inherited, el.toString(), cfg));
-                    changed[0] = true;
+                } else {
+                    MaskingConfig.Resolved r = cfg.resolve(inherited, el.toString());
+                    if (r != null) {
+                        arr.set(i, apply(r, el.toString(), cfg));
+                        changed[0] = true;
+                    }
                 }
             }
         }
     }
 
-    private static String apply(MaskingConfig.Rule rule, String nk, String value, MaskingConfig cfg) {
-        switch (rule) {
-            case FULL:  return maskFull(value);
-            case EMAIL: return maskEmail(value);
-            case PARTIAL: {
-                int[] r = cfg.partialRatio(nk);
-                return r != null ? maskPartial(value, r[0], r[1]) : maskFull(value);
-            }
-            default:    return value;
+    private static String apply(MaskingConfig.Resolved r, String value, MaskingConfig cfg) {
+        switch (r.action) {
+            case FULL:    return maskFull(value);
+            case EMAIL:   return maskEmail(value);
+            case HASH:    return cfg.hashValue(value);
+            case PARTIAL: return maskPartial(value, r.keepFirst, r.keepLast);
+            default:      return maskFull(value);
         }
     }
 

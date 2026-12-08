@@ -39,6 +39,7 @@ public class AccessLogBatchService {
     private final long            maxBatchBytes;
     private final long            retryBufferMaxBytes;
     private final String          database;
+    private final long            maxQueueRows; // 0 = no cap
     private final FallbackManager fallback; // null = disabled → in-memory retry buffer only (pre-2.2 behaviour)
 
     public static final int DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 30;
@@ -119,6 +120,26 @@ public class AccessLogBatchService {
     public AccessLogBatchService(AccessLogCache cache, AccessLogWriter manager, int batchSize,
             int flushIntervalSeconds, String database, long maxBatchBytes, long retryBufferMaxBytes,
             FallbackManager fallback, int shutdownTimeoutSeconds) {
+        this(cache, manager, batchSize, flushIntervalSeconds, database, maxBatchBytes, retryBufferMaxBytes,
+                fallback, shutdownTimeoutSeconds, 0L);
+    }
+
+    /**
+     * @param maxQueueRows when &gt; 0 and a fallback exists, a queue reaching this size is spilled
+     *                     to the fallback store instead of growing. 0 = no cap.
+     */
+    public AccessLogBatchService(AccessLogCache cache, AccessLogWriter manager, int batchSize,
+            int flushIntervalSeconds, String database, long maxBatchBytes, long retryBufferMaxBytes,
+            FallbackManager fallback, int shutdownTimeoutSeconds, long maxQueueRows) {
+        if (maxQueueRows > 0 && fallback == null) {
+            log.warn("clickhouse.max.queue.rows={} ignored: fallback store could not be started", maxQueueRows);
+            maxQueueRows = 0L;
+        }
+        if (maxQueueRows > 0 && maxQueueRows < 2L * batchSize) {
+            log.warn("clickhouse.max.queue.rows={} is below 2x batch size; using {}", maxQueueRows, 2L * batchSize);
+            maxQueueRows = 2L * batchSize;
+        }
+        this.maxQueueRows = maxQueueRows;
         if (shutdownTimeoutSeconds < 1) {
             log.warn("shutdownTimeoutSeconds ({}) is invalid; defaulting to {}",
                     shutdownTimeoutSeconds, DEFAULT_SHUTDOWN_TIMEOUT_SECONDS);
@@ -167,14 +188,24 @@ public class AccessLogBatchService {
 
         long entryBytes = estimateBytes(model.getReqBody(), model.getResBody());
         boolean shouldFlush;
+        List<RestAccessLogModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getBatchList().add(model);
             cache.restQueueBytes += entryBytes;
             shouldFlush = cache.getBatchList().size() >= batchSize
                     || cache.restQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getBatchList());
+                overflowBytes = cache.restQueueBytes;
+                cache.getBatchList().clear();
+                cache.restQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flush();
+        if (overflow != null) spill(LogType.REST, overflow, overflowBytes, this::addToRestRetry, AccessLogBatchService::restBytes);
     }
 
     public void addAccessLog(AccessLogModel model) {
@@ -182,66 +213,138 @@ public class AccessLogBatchService {
 
         long entryBytes = estimateBytes(model.getReqBody(), model.getResBody());
         boolean shouldFlush;
+        List<AccessLogModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getAccessLogBatchList().add(model);
             cache.accessQueueBytes += entryBytes;
             shouldFlush = cache.getAccessLogBatchList().size() >= batchSize
                     || cache.accessQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getAccessLogBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getAccessLogBatchList());
+                overflowBytes = cache.accessQueueBytes;
+                cache.getAccessLogBatchList().clear();
+                cache.accessQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flushAccessLog();
+        if (overflow != null) spill(LogType.ACCESS, overflow, overflowBytes, this::addToAccessRetry, AccessLogBatchService::accessBytes);
     }
 
     public void addLoginReport(UserLoginReportModel model) {
         long entryBytes = estimateLoginReportBytes(model);
         boolean shouldFlush;
+        List<UserLoginReportModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getLoginReportBatchList().add(model);
             cache.loginReportQueueBytes += entryBytes;
             shouldFlush = cache.getLoginReportBatchList().size() >= batchSize
                     || cache.loginReportQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getLoginReportBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getLoginReportBatchList());
+                overflowBytes = cache.loginReportQueueBytes;
+                cache.getLoginReportBatchList().clear();
+                cache.loginReportQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flushLoginReport();
+        if (overflow != null) spill(LogType.LOGIN, overflow, overflowBytes, this::addToLoginReportRetry, AccessLogBatchService::loginReportBytes);
     }
 
     public void addEmailLog(EmailLogModel model) {
         long entryBytes = estimateEmailLogBytes(model);
         boolean shouldFlush;
+        List<EmailLogModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getEmailLogBatchList().add(model);
             cache.emailQueueBytes += entryBytes;
             shouldFlush = cache.getEmailLogBatchList().size() >= batchSize
                     || cache.emailQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getEmailLogBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getEmailLogBatchList());
+                overflowBytes = cache.emailQueueBytes;
+                cache.getEmailLogBatchList().clear();
+                cache.emailQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flushEmailLog();
+        if (overflow != null) spill(LogType.EMAIL, overflow, overflowBytes, this::addToEmailRetry, AccessLogBatchService::emailLogBytes);
     }
 
     public void addSmsLog(SmsLogModel model) {
         long entryBytes = estimateSmsLogBytes(model);
         boolean shouldFlush;
+        List<SmsLogModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getSmsLogBatchList().add(model);
             cache.smsQueueBytes += entryBytes;
             shouldFlush = cache.getSmsLogBatchList().size() >= batchSize
                     || cache.smsQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getSmsLogBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getSmsLogBatchList());
+                overflowBytes = cache.smsQueueBytes;
+                cache.getSmsLogBatchList().clear();
+                cache.smsQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flushSmsLog();
+        if (overflow != null) spill(LogType.SMS, overflow, overflowBytes, this::addToSmsRetry, AccessLogBatchService::smsLogBytes);
     }
 
     public void addOrderDetail(OrderDetailModel model) {
         long entryBytes = estimateOrderDetailBytes(model);
         boolean shouldFlush;
+        List<OrderDetailModel> overflow = null;
+        long overflowBytes = 0L;
         synchronized (cache) {
             if (queuesClosed) { rejectAfterShutdown(); return; }
             cache.getOrderDetailBatchList().add(model);
             cache.orderQueueBytes += entryBytes;
             shouldFlush = cache.getOrderDetailBatchList().size() >= batchSize
                     || cache.orderQueueBytes >= maxBatchBytes;
+            if (maxQueueRows > 0 && cache.getOrderDetailBatchList().size() >= maxQueueRows) {
+                overflow = new ArrayList<>(cache.getOrderDetailBatchList());
+                overflowBytes = cache.orderQueueBytes;
+                cache.getOrderDetailBatchList().clear();
+                cache.orderQueueBytes = 0L;
+                shouldFlush = false;
+            }
         }
         if (shouldFlush) flushOrderDetail();
+        if (overflow != null) spill(LogType.ORDER, overflow, overflowBytes, this::addToOrderRetry, AccessLogBatchService::orderDetailBytes);
+    }
+
+    /**
+     * Queue reached {@code maxQueueRows}: write it straight to the fallback store (off the caller's
+     * thread) so memory stays bounded and nothing is lost. Rows the store can't take go to the
+     * in-memory retry buffer, exactly like a failed flush.
+     */
+    private <T> void spill(LogType type, List<T> rows, long bytes,
+            java.util.function.BiConsumer<List<T>, Long> retry, java.util.function.ToLongFunction<List<T>> sizer) {
+        log.warn("{} queue reached max.queue.rows ({}) — moving {} rows to fallback", type.dir(), maxQueueRows, rows.size());
+        try {
+            pool.execute(() -> {
+                try {
+                    List<T> left = fallback.offer(type, rows);
+                    if (!left.isEmpty()) retry.accept(left, left == rows ? bytes : sizer.applyAsLong(left));
+                } catch (Throwable t) {
+                    retry.accept(rows, bytes);
+                }
+            });
+        } catch (RuntimeException rejected) { // pool already shut down
+            retry.accept(rows, bytes);
+        }
     }
 
     // ---- flush: REST access log ----

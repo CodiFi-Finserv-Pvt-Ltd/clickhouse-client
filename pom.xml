@@ -8,7 +8,7 @@
 
     <groupId>io.github.codifi-repositories</groupId>
     <artifactId>codifi-clickhouse-logs-core</artifactId>
-    <version>2.4.0-SNAPSHOT</version>
+    <version>2.3.1</version>
     <packaging>jar</packaging>
 
     <name>Codifi ClickHouse Logs Core</name>
@@ -105,10 +105,24 @@
             <version>2.31.45</version>
         </dependency>
 
+        <!-- Unit tests (no ClickHouse needed) -->
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>5.10.2</version>
+            <scope>test</scope>
+        </dependency>
+
     </dependencies>
 
     <build>
         <plugins>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>3.2.5</version>
+            </plugin>
 
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
